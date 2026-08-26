@@ -681,7 +681,12 @@ optimize_ilb_ladder <- function(ladder_years,
                                 annual_real_withdrawal = NULL,
                                 total_pot_value        = NULL,
                                 withdrawal_rate_pct    = NULL,
-                                nominal_interest_rate  = 0.05,
+                                # nominal_interest_rate default matches the project's current
+                                # cash_annual_rate (Thesis.R) - kept in sync manually, since
+                                # every real call site passes it explicitly anyway and this
+                                # default is only ever hit by a caller that omits it (e.g. an
+                                # ad-hoc REPL call or a future script).
+                                nominal_interest_rate  = 0.07,
                                 inflation_rate         = 0.05,
                                 start_date             = ILB_MODEL_START_DATE,
                                 bonds                  = ilb_fixed,

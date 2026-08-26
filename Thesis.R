@@ -135,9 +135,22 @@ cash_buffer_months <- 2   # Stated margin on the ILB ladder's opening cash, in m
 # than a fresh margin being stacked on top of it every year.
 bequeathment_pct <- 0.10  # Retiree-set: fraction of the starting pot they want left over at the end
 # of the horizon - in REAL terms. See bequeathment_target_real below.
-cash_annual_rate <- 0.05  # effective annual rate, compounded monthly - also the nominal_interest_rate
+cash_annual_rate <- 0.07  # effective annual rate, compounded monthly - also the nominal_interest_rate
 # fed to optimize_ilb_ladder()'s Fisher real-rate calc (Functions/Bond Selection ILB.R),
 # so needed before the bond ladder section below, not after it as in the old script order.
+#
+# THE PRIMARY DEFINITION - Functions/Sensitivity_Analysis.R sets its own copy of this same
+# value independently (it does not source this file); update both together.
+#
+# WHY 7% (as at Aug 2026): approximating the SARB repo rate / money-market yield - SARB held
+# repo at 7.00% from the May 2026 hike through the July 2026 MPC meeting, and SA money-market
+# funds tracking STeFI were yielding ~7.0-7.2% over the same period. This is a LIVE POLICY
+# RATE, not a structural constant, and should be revisited if writing up much later than
+# Aug 2026. Note the model's bootstrapped inflation_rate (5.8%, above) reflects the full
+# 1994-2026 sample window, which includes the higher pre-inflation-targeting years
+# (1994-1999, averaging ~7-9% CPI); more recent/current inflation has run closer to the
+# 3-5% target band, which is part of why a 7% nominal cash rate is a reasonable current
+# assumption alongside it.
 horizon <- 360
 num_sims <- ncol(equity_monthly_returns)
 
@@ -200,7 +213,7 @@ assert_cpi_anchor(cpi_anchor, ILB_REFERENCE_CPI)
 # here is a modelling choice rather than an arithmetic error, so it is surfaced
 # and left to the reader - but it is surfaced, because the last time the two
 # disagreed by 0.8pp it put 86.5% of ladders into overdraft.
-check_inflation_assumption(inflation_monthly_ratios, inflation_rate)
+check_inflation_assumption(inflation_monthly_ratios, inflation_rate, cash_annual_rate)
 
 # The single real -> nominal bridge, [horizon+1 x n_sims]: row k+1 is the factor
 # for elapsed month k, and row 1 is a literal 1 (a real rand at t0 IS a nominal
@@ -279,7 +292,8 @@ run_boundary_checks(
   valuation_date = ILB_MODEL_START_DATE,
   reference_cpi  = reference_cpi,
   cpi_anchor     = cpi_anchor,
-  cpi_t0         = ILB_REFERENCE_CPI
+  cpi_t0         = ILB_REFERENCE_CPI,
+  real_yc        = real_yc   # enables the ladder_rand_value == reprice_ladder check
 )
 
 boundary_check_golden_path(
@@ -568,10 +582,22 @@ bequeathment_target_path <- bequeathment_target_real * nfac_all[horizon + 1, ]
 # never looked at the cash balance. It is now netted off terminal wealth, so a
 # path that finances its income by running the account down is scored on it.
 #
-# The bond ladder is not a third term: by month 360 every path has long since
-# liquidated it into equity.
-ruin_prob      <- mean(Wealth < bequeathment_target_path)
-depletion_prob <- mean(Wealth <= 0)
+# The bond ladder IS a third term in Wealth_history now (Bond_value_history), but
+# it contributes exactly zero HERE: by month 360 every path's ladder has emptied
+# itself through its own redemptions, so the terminal row is 0 on every path and
+# ruin is unaffected by that change. Note the ladder is never "sold" into equity
+# either - bond_sale_amount at the ladder-exit step measures R0 on every path,
+# because the last bond has always already redeemed by then.
+ruin_prob      <- mean(ruin_flags(Wealth, bequeathment_target_path, bequeathment_target_real))
+# Complete depletion IS ruin measured against a zero target, so it goes through
+# the same definition rather than re-typing the comparison. The bare
+# `mean(Wealth <= 0)` this replaces had exactly the defect ruin_flags() exists to
+# fix: a depleted portfolio carries floating-point residue (7e-24 .. 1e-6) and
+# never lands on exactly 0.0, so it printed 0.00% on runs where 61% of paths
+# were broke. Extended beyond the literal zero-bequest ask deliberately - leaving
+# it would have printed "depletion 0.00%" directly beneath "ruin 61.00%" in the
+# same block, on the same paths.
+depletion_prob <- mean(ruin_flags(Wealth, 0, 0))
 
 # Terminal values deflated back to t0 rands - the only basis on which outcomes
 # 30 years apart are comparable, and the basis the target is set on.
@@ -592,7 +618,7 @@ cat(sprintf("Probability of Complete Depletion (total wealth <= R0): %.2f%%\n", 
 # size of the measurement effect stays visible rather than being quietly absorbed
 # into a headline that moved.
 cat(sprintf("  [for reference, the old equity-only measure: %.2f%%]\n",
-            100 * mean(EPort < bequeathment_target_path)))
+            100 * mean(ruin_flags(EPort, bequeathment_target_path, bequeathment_target_real))))
 
 cat("\n--- Terminal wealth in TODAY'S rands (deflated by each path's own CPI) ---\n")
 print(format(round(quantile(Wealth_real_terminal,
@@ -613,12 +639,13 @@ cat("=======================================================\n")
 # Time index and quantile trajectory vectors.
 #
 # PLOTTED SERIES: total LIQUID wealth = equity + the cash account, which is the
-# series ruin is now measured on. Note what it excludes MID-RUN: the bond ladder
-# itself is not marked monthly (repricing is per-path and expensive - see the
-# annual-review note in Dynamic_Ladder.R), so between t0 and a path's own ladder
-# end this understates the full portfolio by the ladder's market value. It is
-# exact from each path's liquidation onward, and therefore exact at month 360,
-# which is where every headline number is taken. The axis label says so.
+# series ruin is now measured on. As of 2026-08-26 it is the FULL portfolio at
+# every month: equity + cash + the bond ladder marked at market
+# (Dynamic_Ladder.R's Bond_value_history). It previously excluded the bond
+# sleeve mid-run, which understated a R10m pot by R3.4m at t0 - a third of the
+# portfolio - for the whole ladder phase. Terminal values are unchanged, because
+# every path's ladder has emptied itself through its own redemptions before
+# month 360.
 months <- 0:horizon
 p05 <- apply(Wealth_history, 1, quantile, probs = 0.05)
 p50 <- apply(Wealth_history, 1, quantile, probs = 0.50)
@@ -633,7 +660,7 @@ matplot(
   lty = 1,
   col = rgb(0.2, 0.4, 0.8, alpha = 0.03), # Semi-transparent blue for individual paths
   xlab = "Month",
-  ylab = "Equity + Cash (ZAR Millions; excl. unliquidated ladder)",
+  ylab = "Total Wealth: Equity + Cash + Ladder (ZAR Millions)",
   main = "Monte Carlo Simulation: 30-Year Liquid Wealth Paths (1,000 Trajectories)",
   ylim = c(0, quantile(Wealth_mils, 0.99) * 1.05)
 )
@@ -682,7 +709,7 @@ matplot(
   type = "l", lty = 1,
   col = rgb(0.2, 0.5, 0.3, alpha = 0.03),
   xlab = "Month",
-  ylab = "Equity + Cash (ZAR Millions, today's rands)",
+  ylab = "Total Wealth: Equity + Cash + Ladder (ZAR Millions, today's rands)",
   main = "Liquid Wealth in REAL Terms (1,000 Trajectories)",
   ylim = c(0, quantile(Wealth_real_mils, 0.995) * 1.05)
 )

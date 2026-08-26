@@ -255,6 +255,78 @@ reprice_ladder <- function(bond_units, bonds, valuation_date, month, sim,
 }
 
 # ------------------------------------------------------------------------------
+# ilb_flow_schedules() / ladder_rand_value()
+# ------------------------------------------------------------------------------
+# A LEAN, SCALAR-ONLY restatement of reprice_ladder() for the one caller that
+# needs the mark on EVERY (path, month) rather than once a year: the engine's
+# Bond_value_history, which puts the bond sleeve into Wealth_history.
+#
+# WHY IT EXISTS. Measured on this universe, reprice_ladder() costs ~13.6 ms per
+# call while its actual arithmetic costs ~1 ms: the rest is the per-call
+# data.frame construction, the `bonds[bonds$bond_code %in% held, ]` subset and
+# lubridate's %m+%. At ~132 ladder-phase months x 1,000 paths that overhead alone
+# is ~30 minutes on a run that otherwise takes ~9. Marking a ladder monthly is
+# not a new calculation, so it should not cost a new calculation's worth of
+# plumbing.
+#
+# TWO IMPLEMENTATIONS OF ONE QUANTITY IS EXACTLY THE THING THIS PROJECT KEEPS
+# GETTING BURNED BY, so they are held to each other rather than trusted:
+# boundary_check_ladder_rand_value() (Invariants.R) asserts
+#   ladder_rand_value(...) == sum(reprice_ladder(...)$rand_value)
+# over a grid of (month, sim) before any simulation runs, and stops if they
+# ever disagree. Change one, the check fails until you change the other.
+#
+# ilb_flow_schedules() precomputes each bond's FULL real cashflow schedule ONCE,
+# from t0. That is exact, not an approximation: single_ilb_real_cashflows()
+# anchors its coupon grid BACKWARDS FROM THE BOND'S OWN REDEMPTION DATE in exact
+# 6-month steps, so the grid does not depend on start_date at all - start_date
+# only filters it (`dates > start_date`). Building from t0 and re-filtering at a
+# later valuation date therefore yields the identical set of flows.
+ilb_flow_schedules <- function(bonds, valuation_date) {
+  out <- lapply(seq_len(nrow(bonds)), function(i) {
+    single_ilb_real_cashflows(bonds$coupon_rate_real[i], bonds$redemption_amount_pct[i],
+                              bonds$redemption_date[i], valuation_date)
+  })
+  names(out) <- bonds$bond_code
+  out
+}
+
+# ladder_rand_value() returns ONE number: the NOMINAL rand value of the whole
+# holding at (month, sim) - i.e. sum(reprice_ladder(...)$rand_value), with no
+# per-bond breakdown. Arguments match reprice_ladder()'s, plus `schedules` from
+# ilb_flow_schedules() and `valuation_date_now` hoisted by the caller (it depends
+# only on `month`, so recomputing it per path is pure waste).
+#
+# month == 0 reads the static t0 columns, exactly as reprice_ladder() does, so
+# the t0 row of Bond_value_history is the ladder's purchase cost by construction.
+ladder_rand_value <- function(bond_units, bonds, schedules, valuation_date_now,
+                              month, sim, real_yc, reference_cpi,
+                              cpi_t0 = ILB_REFERENCE_CPI) {
+  held <- which(bond_units > 0)
+  if (length(held) == 0L) return(0)
+  codes <- names(bond_units)[held]
+  u     <- as.numeric(bond_units[held])
+
+  if (month == 0) {
+    return(sum(u * bonds$real_price[match(codes, bonds$bond_code)]))
+  }
+
+  curve  <- real_yc$get_real_curve(month = month, sim = sim)
+  tenors <- real_yc$tenors_months
+  total  <- 0
+  for (j in seq_along(codes)) {
+    cf <- schedules[[codes[j]]]
+    if (is.null(cf) || nrow(cf) == 0L) next
+    keep <- cf$date > valuation_date_now          # same strict test as single_ilb_real_cashflows()
+    if (!any(keep)) next                          # redeemed: worth 0, like reprice_bond_real_price()
+    ty <- as.numeric(cf$date[keep] - valuation_date_now) / 365.25
+    y  <- real_curve_yield(ty, curve, tenors) / 100
+    total <- total + u[j] * sum(cf$amount[keep] / (1 + y)^ty)
+  }
+  total * real_to_nominal_factor(month, sim, reference_cpi, cpi_t0)
+}
+
+# ------------------------------------------------------------------------------
 # extend_ilb_ladder()
 # ------------------------------------------------------------------------------
 # The annual-review "Extend & Harvest" purchase: buy what is needed to move the
@@ -353,7 +425,11 @@ reprice_ladder <- function(bond_units, bonds, valuation_date, month, sim,
 #                       already-held portion), and its money is REAL.
 extend_ilb_ladder <- function(bond_units_held, target_years, valuation_date, month, sim,
                               annual_real_withdrawal, bonds, real_yc, reference_cpi,
-                              nominal_interest_rate = 0.05, inflation_rate = 0.05,
+                              # nominal_interest_rate default kept in sync with the project's
+                              # cash_annual_rate (Thesis.R) - see optimize_ilb_ladder()'s
+                              # identical note; the real call site (Dynamic_Ladder.R) always
+                              # passes it explicitly, so this only matters to a caller that omits it.
+                              nominal_interest_rate = 0.07, inflation_rate = 0.05,
                               cash_buffer_months = 0,
                               cpi_t0 = ILB_REFERENCE_CPI,
                               tie_break = c("earliest", "latest", "cheapest"),

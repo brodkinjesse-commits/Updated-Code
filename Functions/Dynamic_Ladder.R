@@ -164,8 +164,50 @@ run_dynamic_ladder_simulation <- function(
     cpi_t0 = ILB_REFERENCE_CPI,
     bequest_target_real = 0,
     decisions_enabled = TRUE,
+    no_ladder = FALSE,
+    # post_ladder_rule: which rule sizes the annual post-ladder withdrawal -
+    # see the annual-review block below for the full contrast. "ARVA" (the
+    # default, unchanged) is mortality-weighted, spends the whole portfolio
+    # (equity + cash) with a bequest reserve and an income floor, and so
+    # varies the amount drawn year to year. "static_drawdown" is the fixed-
+    # liability comparator: a CONSTANT REAL amount Z, struck once at t0 as
+    # static_drawdown_pct x full t0 assets (bonds + cash + equity) and then
+    # escalated by each path's own REALIZED CPI - no floor, no reserve, no
+    # annuity factor, and no percentage ever re-applied to a later balance.
+    # Both rules fund the year from CASH FIRST and sell equity only for the
+    # shortfall. Added for Sensitivity_Analysis.R's ARVA-vs-static comparison.
+    #
+    # NOTE the argument name is historical: static_drawdown_pct is the
+    # percentage used ONCE to derive Z, not a drawdown rate applied annually.
+    post_ladder_rule = c("ARVA", "static_drawdown"),
+    static_drawdown_pct = NA_real_,
     audit = NULL
 ) {
+
+  post_ladder_rule <- match.arg(post_ladder_rule)
+  if (post_ladder_rule == "static_drawdown" &&
+      (!is.finite(static_drawdown_pct) || static_drawdown_pct <= 0 || static_drawdown_pct > 1)) {
+    stop("post_ladder_rule = 'static_drawdown' requires static_drawdown_pct in (0, 1]")
+  }
+
+  # no_ladder = TRUE: every path starts directly in the ARVA phase at t0
+  # (ladder_end_month = 0) instead of ever entering the ladder phase - i.e. no
+  # bonds, no cash buffer, 100% of the pot in equity from month 1, decumulated
+  # by the SAME ARVA mechanics (age progression, annuity factor, bequest
+  # reserve, income floor) used everywhere else in this function. This is a
+  # two-line change deliberately, not a second ARVA implementation: with
+  # ladder_idx always empty, the entire ladder-review block above is simply
+  # never entered, and the monthly loop's existing `phase == "arva"` branch
+  # runs from month 1 unmodified. real_income[s] (below) stays at
+  # base_annual_withdrawal for the whole run - nothing ever cuts it, since
+  # Defend only fires from the ladder-review block - so the ARVA income floor
+  # here is exactly wd * pot indexed to today's rands, the same target level
+  # the ladder secures in the ladder-enabled runs.
+  #
+  # Callers pass a zero-cost res_ilb_initial stub (bond_units all zero,
+  # cash_at_start = 0, total_outlay = 0) so EPort below starts at the full pot
+  # and cash starts at zero. Added for Functions/Sensitivity_Analysis.R's
+  # "no ladder" baseline arm - see that file's header.
 
   num_sims   <- ncol(equity_monthly_returns)
   n_bonds    <- nrow(ilb_bonds)
@@ -194,13 +236,17 @@ run_dynamic_ladder_simulation <- function(
   base_annual_withdrawal <- wd * pot
 
   # ---- Per-path state -----------------------------------------------------
-  phase                <- rep("ladder", num_sims)     # "ladder" or "arva"
+  phase                <- rep(if (no_ladder) "arva" else "ladder", num_sims)
   ladder_years_current <- rep(ladder_length, num_sims)
   # T0-REAL annual income. Only a Defend cut ever changes this. There is no
   # reset month: indexation always runs from t0.
   real_income          <- rep(base_annual_withdrawal, num_sims)
   bond_sale_amount     <- rep(NA_real_, num_sims)
-  ladder_end_month     <- rep(NA_integer_, num_sims)
+  # no_ladder: 0 rather than NA, so the ARVA branch's
+  # `months_into_arva <- m - ladder_end_month[s] - 1` is 0 at m = 1 - the
+  # annual review fires on month 1 exactly as it would on the first
+  # anniversary of a real ladder's end.
+  ladder_end_month     <- rep(if (no_ladder) 0L else NA_integer_, num_sims)
   arva_year_index      <- rep(0L, num_sims)
   # TRUE once this path's anchor (latest-redeeming HELD bond) has matured with
   # no replacement bought. Once set, no further purchase is attempted: the
@@ -221,6 +267,35 @@ run_dynamic_ladder_simulation <- function(
 
   cash_account <- rep(res_ilb_initial$cash_at_start, num_sims)
   EPort        <- rep(pot - res_ilb_initial$total_outlay, num_sims)
+
+  # ---- Z: THE STATIC WITHDRAWAL LEVEL -------------------------------------
+  # Only used when post_ladder_rule == "static_drawdown", and struck ONCE,
+  # here, at t0. Z is static_drawdown_pct applied to FULL t0 ASSETS - bonds at
+  # cost + opening cash + equity - which makes it a REAL RAND AMOUNT in t0
+  # rands, not a rate. The percentage is not the static part of this rule; Z
+  # is. Nothing recomputes it, and no balance is ever multiplied by
+  # static_drawdown_pct again.
+  #
+  # The three components sum to `pot` by construction (total_outlay =
+  # total_cost + cash_at_start, and EPort starts at pot - total_outlay), so
+  # this is arithmetically static_drawdown_pct * pot. It is written out in
+  # components deliberately: "the percentage applied to full assets at time
+  # zero" is the definition, and equality with pot is a consequence of the t0
+  # allocation being exhaustive, not the definition itself. If a future change
+  # ever lets t0 assets differ from pot, this follows the assets.
+  #
+  # Z IS NOT real_income, and the two must not be conflated. real_income is
+  # the LADDER's secured income and a Defend cut permanently lowers it; Z is
+  # fixed at t0 and no decision ever moves it. A path that Defended during the
+  # ladder phase therefore steps back UP to the full Z at its first
+  # post-ladder withdrawal.
+  static_Z_real <- if (post_ladder_rule == "static_drawdown") {
+    static_drawdown_pct * (res_ilb_initial$total_cost +
+                             res_ilb_initial$cash_at_start +
+                             (pot - res_ilb_initial$total_outlay))
+  } else {
+    NA_real_
+  }
 
   # ---- Deposit schedules ---------------------------------------------------
   # Two schedules are carried, deliberately:
@@ -253,6 +328,34 @@ run_dynamic_ladder_simulation <- function(
   # ---- History ------------------------------------------------------------
   EPort_history           <- matrix(0, nrow = horizon + 1, ncol = num_sims)
   Cash_history            <- matrix(0, nrow = horizon + 1, ncol = num_sims)
+  # Bond_value_history[k + 1, s] is the NOMINAL mark of path s's bond sleeve at
+  # ELAPSED month k - i.e. at the END of simulation month k, the same instant
+  # EPort_history and Cash_history record. Row 1 is t0 and equals the ladder's
+  # purchase cost by construction.
+  #
+  # WHY THE MONTH INDEX MATTERS HERE. A coupon landing in simulation month m is
+  # credited to cash in month m, so it appears in Cash_history[m + 1, ]. The mark
+  # at ELAPSED month m keeps only flows strictly AFTER t0 + m months
+  # (single_ilb_real_cashflows filters `dates > start_date`), so that same coupon
+  # is already excluded from Bond_value_history[m + 1, ]. The two therefore hand
+  # the money over cleanly and it is never counted in both - which is the whole
+  # reason this is repriced monthly rather than carried forward from the annual
+  # review, where a stale mark would still contain coupons already sitting in the
+  # bank. (No ILB in this universe redeems on the 1st, and t0 is the 1st, so no
+  # flow ever falls exactly ON a month boundary and slips through both filters.)
+  Bond_value_history      <- matrix(0, nrow = horizon + 1, ncol = num_sims)
+  # Each bond's full real cashflow schedule, built ONCE from t0 - see
+  # ilb_flow_schedules() for why building from t0 and re-filtering later is exact
+  # rather than approximate.
+  bond_flow_schedules     <- ilb_flow_schedules(ilb_bonds, valuation_date)
+  # t0 row: every path holds the same initial ladder, so this is the purchase
+  # cost. boundary_check_reprice_t0() already asserts reprice_ladder(month = 0)
+  # == res_ilb_initial$total_cost, and boundary_check_ladder_rand_value() asserts
+  # the lean marker agrees with reprice_ladder(), so this row is pinned to the
+  # selector's own number by two checks rather than by assumption.
+  Bond_value_history[1, ] <- ladder_rand_value(
+    bond_holdings[1, ], ilb_bonds, bond_flow_schedules, valuation_date,
+    0, 1, real_yc, reference_cpi, cpi_t0)
   Cash_deposit_history    <- matrix(0, nrow = horizon,     ncol = num_sims)
   Cash_withdrawal_history <- matrix(0, nrow = horizon,     ncol = num_sims)
   Cash_interest_history   <- matrix(0, nrow = horizon,     ncol = num_sims)
@@ -572,6 +675,55 @@ run_dynamic_ladder_simulation <- function(
         months_into_arva <- m - ladder_end_month[s] - 1
         if (months_into_arva %% 12 == 0) {
           arva_year_index[s] <- arva_year_index[s] + 1
+
+          if (post_ladder_rule == "static_drawdown") {
+            # --- STATIC (REAL) WITHDRAWAL ----------------------------------
+            # A FIXED REAL RAND AMOUNT, not a fixed percentage. Z
+            # (static_Z_real, struck once at t0 - see its definition above)
+            # is static_drawdown_pct applied to FULL t0 assets: bonds at
+            # cost + opening cash + equity. The PERCENTAGE is only the
+            # device that sets Z; it is never applied to a balance again.
+            # From the first post-ladder review onward the retiree draws the
+            # same PURCHASING POWER every year, so the first withdrawal
+            # after the ladder ends is worth exactly Z in t0 rands.
+            #
+            # Escalated by this path's OWN REALIZED CPI via nfac, NOT by the
+            # flat inflation_rate assumption: a path that realized hotter
+            # inflation draws a correspondingly larger nominal amount, the
+            # same convention the ladder's own withdrawals use.
+            w <- static_Z_real * nfac[m, s]
+
+            # A fixed real liability CAN exhaust the portfolio - that is the
+            # defining difference from a percentage-of-balance rule, which
+            # is geometric and never reaches zero. Clamp the draw to what
+            # actually exists, matching the ARVA branch's own convention: a
+            # withdrawal cannot manufacture assets that are not there.
+            portfolio <- EPort[s] + cash_open[s]
+            w <- min(w, max(0, portfolio))
+
+            ARVA_withdrawal_history[arva_year_index[s], s] <- w
+
+            # CASH FIRST, then sell equity for the remainder only. The full
+            # year's withdrawal has to be sitting in the bank account at the
+            # start of the withdrawal year, so the transfer out of equity is
+            # the SHORTFALL, not the whole amount: with w = 1000 against a
+            # cash balance of 500, 500 of equity is sold, not 1000.
+            # cash_open[s] is the right balance to net off - it is month
+            # m-1's closing balance with this month's interest already
+            # credited, i.e. the money genuinely available at the review
+            # (cash_account[s] has not been updated for month m yet).
+            #
+            # min(..., EPort[s]) stops the transfer manufacturing equity
+            # that is not there; max(0, ...) stops a negative equity balance
+            # being "sold". A negative cash_open makes the transfer LARGER
+            # by exactly the overdraft, repaying it out of equity - the same
+            # self-healing behaviour the ARVA branch has.
+            transfer <- max(0, min(w - cash_open[s], EPort[s]))
+            EPort[s] <- EPort[s] - transfer
+            acc_arva_transfer[s] <- acc_arva_transfer[s] + transfer
+            deposit_m[s] <- transfer
+            current_monthly_withdrawal[s] <- w / 12
+          } else {
           age_now <- start_age + ladder_end_month[s] / 12 + (arva_year_index[s] - 1)
           nominal_curve_vec <- yc$get_curve(month = curve_month, sim = s)
           af <- arva_annuity_factor(age_now, nominal_curve_vec, yc$tenors_months, max_age = max_age)
@@ -621,12 +773,32 @@ run_dynamic_ladder_simulation <- function(
           # THE INCOME FLOOR. As years_left shrinks the reserve approaches the
           # full target, so a portfolio only just above it would otherwise pay
           # almost nothing for the last few years - a retiree starving to
-          # protect their own estate. The floor is the real income the ladder
-          # was securing (cut by any Defend, indexed to today): the retiree
-          # never draws less than the level the whole strategy was built
-          # around, and the bequest is sacrificed instead. On bad paths that
-          # genuinely depletes the portfolio, which is the honest outcome.
-          w_floor <- real_income[s] * nfac[m, s]
+          # protect their own estate. The floor is the level the retiree
+          # retired on: the ORIGINAL wd * pot in t0 rands, indexed to today by
+          # this path's own realized CPI. They never draw less than that, and
+          # the bequest is sacrificed instead. On bad paths that genuinely
+          # depletes the portfolio, which is the honest outcome.
+          #
+          # DELIBERATELY base_annual_withdrawal, NOT real_income[s] (changed
+          # 2026-08-25). real_income is the LADDER's income and a Defend cut
+          # lowers it permanently; using it here let a ladder-phase cut follow
+          # the retiree into a decumulation phase that has no ladder to defend
+          # and no mechanism to ever restore the income. It also made the ARVA
+          # arm and the static_drawdown arm structurally non-comparable: the
+          # static rule's Z is fixed at t0 and ignores Defend, so on any path
+          # that defended the two rules were being asked to deliver different
+          # incomes while being scored on the same ruin metric. Both floors are
+          # now the same t0-real level, wd * pot.
+          #
+          # CONSEQUENCE, accepted: a path that defended during the ladder phase
+          # steps back UP to the full level at its first ARVA withdrawal. Defend
+          # is now a LADDER-PHASE guardrail only - it still cuts the payments
+          # actually made while the ladder runs, and still feeds the funded
+          # ratio and extension sizing through real_income - but it no longer
+          # binds the post-ladder rule. Expect this to raise ARVA's measured
+          # ruin, since it removes the relief that defended (i.e. already
+          # struggling) paths used to carry into ARVA.
+          w_floor <- base_annual_withdrawal * nfac[m, s]
           w <- max(w_target, min(w_floor, max(0, portfolio)))
           w <- min(w, max(0, portfolio))
           if (w > w_target + 1e-9) arva_floor_years[s] <- arva_floor_years[s] + 1L
@@ -650,13 +822,19 @@ run_dynamic_ladder_simulation <- function(
           acc_arva_transfer[s] <- acc_arva_transfer[s] + transfer
           deposit_m[s] <- transfer
           current_monthly_withdrawal[s] <- w / 12
+          }
         }
-        # Interest accrues in the account and is NOT paid out separately. It
-        # does not vanish into the bequest either: because the entitlement above
-        # is struck on equity PLUS cash, every rand of interest earned raises
-        # next year's w and is spent through that. (An earlier revision added
-        # the interest to each month's payment directly; sizing ARVA on the full
-        # portfolio subsumes it, so that was reverted.)
+        # Interest accrues in the account and is NOT paid out separately. Under
+        # ARVA it does not vanish into the bequest either: because the
+        # entitlement is struck on equity PLUS cash, every rand of interest
+        # earned raises next year's w and is spent through that. (An earlier
+        # revision added the interest to each month's payment directly; sizing
+        # ARVA on the full portfolio subsumes it, so that was reverted.) Under
+        # static_drawdown interest is not spent through the SIZING formula -
+        # w is a fixed real amount that no balance enters - but it is not idle
+        # either: a larger cash balance directly shrinks the equity sale that
+        # funds the year, so the interest is spent through the FUNDING side
+        # instead. Either way it stays in the retiree's wealth.
         withdrawal_m[s] <- current_monthly_withdrawal[s]
       }
     }
@@ -702,6 +880,31 @@ run_dynamic_ladder_simulation <- function(
     acc_equity_gain <- acc_equity_gain + gain
     EPort           <- EPort + gain
     EPort_history[m + 1, ] <- EPort
+
+    # --- Mark the bond sleeve, per path, at elapsed month m ------------------
+    # This is what puts the ladder into Wealth_history. Before this existed
+    # Wealth_history was equity + cash only, so during the ladder phase it
+    # omitted the entire bond sleeve (R3.4m of a R10m pot at t0) - any reading
+    # of mid-run "wealth", including Sensitivity_Analysis.R's overdraft heatmap,
+    # was of a retiree's equity and bank account while ignoring their bonds.
+    #
+    # ladder_rand_value() rather than reprice_ladder(): identical number, ~13x
+    # cheaper, and held to reprice_ladder() by boundary_check_ladder_rand_value()
+    # before any run starts. valuation_date_bv depends only on m, so it is
+    # hoisted out of the path loop - lubridate's %m+% is a large part of what
+    # made the full repricer too slow to call monthly.
+    #
+    # Paths already in ARVA hold nothing (the ladder is emptied at exit), and
+    # ladder_rand_value() returns 0 immediately on an empty holding, so the cost
+    # is borne only by paths still in the ladder phase.
+    valuation_date_bv <- valuation_date %m+% months(m)
+    for (s in 1:num_sims) {
+      if (any(bond_holdings[s, ] > 0)) {
+        Bond_value_history[m + 1, s] <- ladder_rand_value(
+          bond_holdings[s, ], ilb_bonds, bond_flow_schedules, valuation_date_bv,
+          m, s, real_yc, reference_cpi, cpi_t0)
+      }
+    }
 
     audit_assert(audit, "equity balance is finite", is.finite(EPort),
                  sim = 1:num_sims, month = m)
@@ -754,11 +957,20 @@ run_dynamic_ladder_simulation <- function(
   # account - the annuity factor approaches 1 as age approaches max_age, so the
   # final withdrawals move nearly everything across. On the base case that gap
   # was 80.6% vs 40.0% ruin: the same portfolio, scored twice, 40 points apart.
-  Wealth_history <- EPort_history + Cash_history
+  # Bond_value_history is the third term. Before it existed this was equity +
+  # cash only, so mid-run "wealth" silently excluded the bond sleeve - the one
+  # asset the whole strategy is built around, and 34% of the pot at t0. TERMINAL
+  # wealth is unaffected: every path's ladder has emptied itself into the cash
+  # account long before month 360 (the bond leg self-liquidates through its own
+  # redemptions - bond_sale_amount at the ladder-exit step is R0 on every path),
+  # so Bond_value_history's last row is zero and ruin_prob is unchanged. What
+  # changes is the SHAPE of the series between t0 and the ladder's end.
+  Wealth_history <- EPort_history + Cash_history + Bond_value_history
 
   list(
     EPort_history           = EPort_history,
     Cash_history            = Cash_history,
+    Bond_value_history      = Bond_value_history,
     Wealth_history          = Wealth_history,
     Cash_deposit_history    = Cash_deposit_history,
     Cash_withdrawal_history = Cash_withdrawal_history,

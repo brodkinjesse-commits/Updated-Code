@@ -261,11 +261,13 @@ Functions/
   ILB_Repricing.R                 # sourced 9th - reprice/extend the ladder at future dates
   Invariants.R                    # sourced 10th - identities, boundary checks, audit
   Summarise_Run.R                 # NOT sourced by Thesis.R - reporting layer for saved runs
-  Sensitivity_Analysis.R          # SECOND entry point - BROKEN, not migrated
+  Sensitivity_Analysis.R          # SECOND entry point - migrated onto the real engine, see below
   bootstrap_returns.R             # LEGACY, unused
 Data/                             # gitignored - present locally only
-Runs/                             # gitignored - .rds run bundles, tens of MB each
-sensitivity_plots/                # five PNGs - STALE, from the old nominal Redington model
+Runs/                             # gitignored - .rds run bundles, tens of MB each; also
+                                   #   Runs/sensitivity_cache/ - small per-config .rds
+                                   #   checkpoints from Sensitivity_Analysis.R (see below)
+sensitivity_plots/                # 24 PNGs + one CSV from Sensitivity_Analysis.R (see below)
 Rplots.pdf                        # tracked build artifact; probably should be gitignored
 ```
 
@@ -331,7 +333,10 @@ space; the *same* spread of ratios is what made defect 1 so large.
 5. **Parameters.** `pot = R10m`, `wd = 6%`, `ladder_length = 8`, `max_ladder_years = 15`,
    `extend_by = 1`, `defend_cut = 5%`, **`inflation_rate = 5.8%`** (expectations only - set to
    the bootstrap's own mean, see defect 6), **`cash_buffer_months = 2`**,
-   `bequeathment_pct = 10%` **real**, `cash_annual_rate = 5%`, `horizon = 360`, ages 60 → 90.
+   `bequeathment_pct = 10%` **real**, **`cash_annual_rate = 7%`** (raised from 5%; tracks the
+   SARB repo rate context as of Aug 2026, ~7.00–7.2% — a live policy rate, see `Thesis.R`'s own
+   comment for the full rationale and the note that it should be revisited if written up later),
+   `horizon = 360`, ages 60 → 90.
 6. **Simulate the nominal yield curve** — same horizon/n_sims as the bootstrap, so indices line
    up.
 7. **Build the real curve and Reference CPI**, then **`assert_cpi_anchor()`** and
@@ -366,85 +371,164 @@ space; the *same* spread of ratios is what made defect 1 so large.
 
 ### Base-case numbers (8y ladder, R10m pot, 6% wd, 1 Aug 2026)
 
-The **bond** purchase is unchanged by the rewrite — the selector was never the thing that was
-wrong. Only the cash leg moved, and for two stated reasons: `inflation_rate` at 5.8% rather than
-5% lowers the Fisher real rate on cash (R789,128 → R813,942), and `cash_buffer_months = 2` adds
-a stated margin on top.
+**Refreshed 2026-08-24** — a fresh `Thesis.R` run at 1,000 paths, `cash_annual_rate = 7%`,
+unmodified logic (`set.seed(392)`, so the equity/CPI paths are numerically identical to every
+prior run below this point; only the parameter changed). Every audit passed (`RESULT: all
+identities held on every path, every month` — cash identity, extension conserves wealth, funded
+ratio matches income paid, deposit conversion, terminal reconciliation, all at 100%), so nothing
+below is an arithmetic or plumbing defect. **The numbers below were initially flagged as an
+unexplained anomaly and have since been investigated and resolved** — see "Investigated and
+resolved" right after this block. Short version: the swing versus the *previously documented* 5%
+figures was real, but it was not caused by `cash_annual_rate` — a controlled same-seed
+comparison traced it to the old figures themselves being stale from an earlier, unrelated engine
+change. The ruin figure and residual-cash figure below can be quoted directly; the *old* 5%
+figures elsewhere in this document are the ones that can no longer be trusted without the same
+kind of refresh.
+
+The **bond** purchase is unchanged, exactly as documented — the selector was never the thing that
+was wrong, and this run reconfirms it: **R3,404,648.81, to the cent**, identical to the pre-7%
+run. Only the cash leg moved, and for the reason the Analysis workflow section states: at 7%
+nominal against 5.8% inflation the Fisher real rate on ladder cash is now **+1.134% real**
+(`= (1.07)/(1.058) - 1`), up from ≈0% at the old 5% rate — so less cash is needed upfront to
+clear the same solve, and slightly more of the pot goes to equity instead.
 
 ```
-ILB PURCHASE COST : R 3,404,649
-+ opening cash    : R   913,942   (18.3 months of income; cash is 21.2% of outlay)
-    of which solved : R 813,942   (the binding minimum C*)
-    of which buffer : R 100,000   (2 months, stated margin over C*)
-= TOTAL t0 OUTLAY : R 4,318,591
-Equity            : R 5,681,409   (56.81% of pot)
-Bonds used        : R210, I2029, I2031, I2033, R202  (5 blocks)
+ILB PURCHASE COST : R 3,404,648.81   (unchanged - the bond leg is untouched)
++ opening cash    : R   882,567.41   (17.7 months of income; cash is 20.6% of outlay)
+    of which solved : R 782,567.41   (the binding minimum C*)
+    of which buffer : R 100,000.00   (2 months, stated margin over C*)
+= TOTAL t0 OUTLAY : R 4,287,216.22
+Equity            : R 5,712,784      (57.13% of pot)
+Bonds used        : R210, I2029, I2031, I2033, R202  (5 blocks, same bonds as before)
 Cash-only months  : 1-19
 ```
 
 What that bought, measured over 1,000 paths:
 
 ```
-paths whose cash account ever went negative :   12 / 1000   (was 308 / 1000)
-worst path                                  :    3 months under, deepest R-144,588
+paths whose cash account ever went negative :    0 / 1000   (was 12 / 1000 at 5%; 308 / 1000 pre-defect-6-fix)
+extend decisions skipped as unaffordable    :    0 / 1000
 
-extensions executed                         : 4,359 across 1,000 paths (median 6)
-harvested for bonds, median per path        : R3,804,898
-harvested for the cash bridge, median       : R0  -  995 of 1,000 paths needed NONE
+extensions executed                         : 3,874 across 1,000 paths (median 3, was median 6 at 5%)
+harvested for bonds, median per path        : R2,232,858   (was R3,804,898 at 5%)
+harvested for the cash bridge, median       : R0  -  1,000 of 1,000 paths needed NONE
 ```
-
-That last line is the clearest statement of defect 7: once the top-up is sized as a projected
-shortfall rather than a re-charged requirement, **995 paths out of 1,000 turn out never to have
-needed one at all.** Every rand of it was being harvested from equity and parked in cash.
 
 ### Headline results (1,000 paths, all identities passing)
 
+> **STALE — every ARVA figure below predates 2026-08-25.** Two engine changes since:
+> (1) ARVA's income floor no longer tracks Defend cuts (it is now the original `wd * pot`, not
+> `real_income`), which **raises** measured ruin by removing the relief defended paths carried
+> into ARVA; and (2) the `static_drawdown` comparator was rewritten from a percentage-of-equity
+> rule into a fixed real amount `Z`. The arithmetic is unaffected — the invariant layer covers
+> identities, not headline numbers — but the figures in this block, the ruin percentages, the
+> income distribution and `real_income_final` are all from the previous behaviour. Re-run before
+> quoting. This is the same failure mode documented under "Investigated and resolved": numbers
+> embedded in prose go stale silently.
+
+
 ```
-Terminal wealth, NOMINAL      median R 5,786,086   mean R 7,764,924   sd R 6,958,773
+Terminal wealth, NOMINAL      median R 4,989,109   mean R 5,920,965   sd R 6,746,454
 Terminal wealth, TODAY'S RANDS
      5%       25%       50%       75%       95%
-  440,541   713,039 1,079,748 1,756,160 4,012,624      mean R 1,495,860
+       0         3   924,119 1,885,517 3,494,319      mean R 1,163,251
 
-Terminal split (nominal medians)   equity R 2,063,955 | residual cash R 3,615,996
+Terminal split (nominal medians)   equity R 4,889,725 | residual cash R 92,308
 Paths ending with cash < 0                             0 / 1000
 
 Bequeathment target                R 1,000,000 in today's rands
-  per-path nominal target          median R 5,345,487  (R 3.86m - R 8.36m)
+  per-path nominal target          median R 5,314,993  (R 3.75m - R 7.40m)
 
-PROBABILITY OF RUIN                45.30%      [old equity-only measure: 80.60%]
+PROBABILITY OF RUIN                50.70%      [old equity-only measure: 50.80%]
 Probability of complete depletion   0.00%
 
-Real income   start R600,000 | final median R570,000 (one Defend), 5th pct R514,425
-              445 / 1000 paths never had to cut income at all
-Ladder        739 / 1000 locked; 470 finish at the 15-year cap
+Real income   start R600,000 | final median R570,000, 5th pct R514,425, 95th pct R600,000
+              339 / 1000 paths never had to cut income at all
+Ladder        672 / 1000 locked; 393 finish at the 15-year cap
 ```
 
-Runtime is load-sensitive: this run took 28.0 minutes, an identical earlier one 12.7.
+Total script runtime: 9.25 minutes (sim itself: 9.12 minutes) — see the load-sensitivity note
+below; this is well under the 12.7–28.0 minute range the pre-7% runs took, on the same hardware
+class, purely from shared system load.
 
-**Two things to read carefully before quoting any of this.**
+#### Investigated and resolved: the anomaly was NOT `cash_annual_rate` — the old baseline was stale
 
-1. **Residual cash was the majority of terminal wealth, and the reason was measured, not
-   guessed.** It is *not* that the cash account sits inert after the ladder ends — it compounds.
-   ARVA moves a whole year of income into cash in one lump and pays it out at 1/12 a month, so
-   half a year of income sits idle earning `cash_annual_rate`, and that interest used to accrete
-   rather than be spent. Traced on one path: ARVA deposits and payments were **exactly equal**
-   at R214,465,014 each, interest came to R8,059,865, and terminal cash was R8,248,175 — the
-   closing balance *was* the accumulated interest. That float is no longer left to ride: ARVA
-   now strikes its entitlement on equity **plus** the cash account and spends the cash first, so
-   every rand of interest raises the next year's withdrawal and is consumed through it. (An
-   earlier revision instead paid the interest out directly each month; sizing ARVA on the full
-   portfolio subsumes that, so it was reverted — see the ARVA block in `Dynamic_Ladder.R`.) What
-   remains is the genuine ladder-phase residual, decomposed below.
-2. **The 45.30% vs 80.60% gap is measurement, not improvement.** It is the same portfolio scored
-   two ways. Do not present the fall as an effect of any change to the strategy.
+An earlier version of this section flagged three figures (extensions/path, terminal residual
+cash, the equity-only-vs-total ruin gap) as having moved by more than a 5%→7% rate change should
+plausibly explain, with a "path-dependent decision cascade" hypothesis offered as unconfirmed
+speculation. **That hypothesis was wrong, and has been replaced below with a confirmed
+explanation** — traced 2026-08-24 by running three controlled comparisons: (1) a 100-path
+same-seed A/B at 5% vs 7% on the *current* engine, (2) a full 1,000-path, `set.seed(392)` run of
+`Thesis.R` completely unmodified except `cash_annual_rate` reverted to 5% (i.e. the exact
+production setup, at the old rate, on the *current* code), compared directly against (3) the
+already-refreshed 7% run above.
 
-What *did* change is everything downstream. **Results from before this rewrite are not
-comparable** — the ladder was marked at 1.80× cost, deposits ran ~1.8× hot, extensions were
-under-charged, and ruin was scored against a target worth 23% of its stated value.
+**(1) At matched seed/bootstrap on the current engine, `cash_annual_rate` 5%→7% changes almost
+nothing per-path.** 98 of 100 paths had *identical* extension counts and *identical*
+`ladder_end_month`; `ladder_locked` status matched on all 100. Terminal wealth improved on 99/100
+paths (median +R241,392) — the *expected* direction from a higher cash rate — and terminal
+residual cash went *up* slightly (median R62,585 → R90,759), not down. None of this resembles the
+originally-flagged swing.
+
+**(2) The full-scale confirmation makes the point conclusively.** Same seed, same bootstrap, same
+unmodified `Thesis.R`, only the rate reverted:
+
+| | Old CLAUDE.md figure ("at 5%") | **Confirmed 5%** (current code, N=1,000) | **Confirmed 7%** (this refresh) |
+|---|---|---|---|
+| Cash went negative | 12 / 1000 | **12 / 1000** (exact match) | 0 / 1000 |
+| Extensions executed (median/path) | 6 | **3** | 3 |
+| Harvested for bonds (median) | R3,804,898 | **R2,196,355** | R2,232,858 |
+| Terminal residual cash (median) | R3,615,996 | **R63,117** | R92,308 |
+| Ruin (equity + cash) | 45.30% | **52.80%** | 50.70% |
+| Ruin (equity-only) | 80.60% | **53.00%** | 50.80% |
+| Equity-only vs. total gap | 35 points | **0.2 points** | 0.1 points |
+
+**Read the middle column against the outer two, not the outer two against each other.** The
+*confirmed* 5% and 7% columns are close on every metric — modest, sensible differences in the
+expected direction (median extensions unchanged at 3; residual cash slightly *higher*, not lower,
+at 7%; ruin ~2 points *lower* at 7%). It is the **old CLAUDE.md column** that is the outlier on
+both sides. The exact 12/1000 negative-cash match between the old figure and the confirmed-5%
+column is the tell: it confirms the old run used this same seed and bootstrap, which means the
+**engine code itself** — not `cash_annual_rate` — changed at some point between when those old
+headline numbers were written and this refresh, most likely one of the many decision-matrix,
+extension-sizing, or ARVA changes made earlier in this project's history, whose effect on the
+headline numbers was simply never re-measured until now. The old numbers had gone stale over that
+whole stretch, not just over the single rate change this refresh set out to update.
+
+**What remains unresolved, and is a smaller, separate question than originally framed:** *which*
+specific earlier change moved the median extension count from 6 to 3 and shrank the ladder-phase
+residual by roughly 50×. That would need a `git bisect`-style walk through this project's history
+re-running the base case at each step — not attempted here, since it is no longer blocking:
+`cash_annual_rate` is exonerated, both the 5% and 7% figures above are now a clean same-codebase
+pair, and the current headline numbers (this run, at 7%) can be quoted **without the
+"provisional" caveat** the previous version of this section carried. If it matters for the
+write-up, the interesting comparison to make would be "current engine vs. the engine as it stood
+when the old figures were captured" — a code-archaeology question, not a `cash_annual_rate`
+question.
+
+What *did* change since the original invariant rewrite is everything downstream of it, for the
+reasons already well-documented: **results from before that rewrite are still not comparable** —
+the ladder was marked at 1.80× cost, deposits ran ~1.8× hot, extensions were under-charged, and
+ruin was scored against a target worth 23% of its stated value. This investigation adds one more
+data point to that same lesson: numbers embedded in prose go stale silently, and the invariant
+layer catches arithmetic errors, not stale headline figures — only re-running catches those.
 
 ### Where the ladder-phase cash residual comes from
 
-Measured by switching off one cause at a time (25 paths, medians, t0 real rands):
+**This section's own A/B/C/D table below is still stale** — unlike "Base-case numbers" and
+"Headline results" above, it was not refreshed by the 2026-08-24 `Thesis.R` run, because it comes
+from a bespoke 25-path toggle experiment (buffer/defend/CPI switched off one at a time) that is
+not part of the repo and would need rebuilding separately - a plain `Thesis.R` run does not
+reproduce it. The investigation above (see "Investigated and resolved") found that the
+*terminal* residual cash figure this table's own intro used to cite (R3,615,996) was itself a
+stale, pre-dated-by-other-code-changes number, not a clean `cash_annual_rate`-driven figure - so
+there is no longer a reason to expect this table's numbers to have moved by anything unusual
+either; they are simply old and would need the toggle experiment rebuilt on the *current* engine
+(at either rate) to be trustworthy again, the same as any other pre-refresh figure in this
+document.
+
+Measured by switching off one cause at a time (25 paths, medians, t0 real rands) — **at the OLD
+`cash_annual_rate = 5%`, on an engine version that may predate other since-changed logic too**:
 
 | Config | Median cash at that path's own ladder end |
 |---|---|
@@ -489,20 +573,84 @@ to cover a shortfall — a deliberate choice, see limitations). On the old metri
 **free**, because ruin never looked at the cash balance. It is now netted off terminal wealth,
 so a path that finances its income by running the account down is scored on it.
 
-The bond ladder is not a third term: by month 360 every path has long since liquidated it into
-equity. The equity-only figure is still printed alongside, so the size of the measurement effect
-stays visible.
+The bond ladder IS a third term in `Wealth_history` as of 2026-08-26, but it contributes exactly
+zero here: by month 360 every path's ladder has emptied itself through its own redemptions, so
+the terminal row is 0 on every path and ruin is unchanged by that. The equity-only figure is
+still printed alongside, so the size of the measurement effect stays visible.
 
-`ruin_prob <- mean(Wealth < bequeathment_target_path)` where `Wealth = EPort + Cash` and
+The comparison lives in **one place**, `ruin_flags()` in `Functions/Invariants.R`, because it is
+consumed by four separate call sites that must agree exactly — `Thesis.R`,
+`Sensitivity_Analysis.R`'s `run_config()`, that file's graph-12 `permanent_ruin_month` block
+(which asserts `n_permanent_ruin == round(ruin_prob * num_sims)`), and `Summarise_Run.R`:
 
 ```r
+ruin_flags <- function(wealth, target_path, target_real, tol = 1e-6) {
+  if (target_real <= 0) wealth <= target_path + tol else wealth < target_path
+}
+
 bequeathment_target_real <- bequeathment_pct * pot                     # R1,000,000, today's rands
 bequeathment_target_path <- bequeathment_target_real * nfac_all[horizon + 1, ]
+ruin_prob <- mean(ruin_flags(Wealth, bequeathment_target_path, bequeathment_target_real))
 ```
 
 i.e. **R1m of today's purchasing power**, inflated to month-360 rands by **each path's own
 realized CPI**. A high-inflation path is judged against a target that kept up with its own
 inflation, exactly as the withdrawals are.
+
+#### The zero-target case is special, deliberately (changed 2026-08-26)
+
+Against a **positive** target the test is strict (`<`): landing exactly on the bequest goal
+*met* the goal and is not ruin. That is unchanged, and every recorded figure in this document
+computed against a positive target is unaffected — re-measured at `wd = 6%`, ladder 8y: **48.00%
+both before and after**.
+
+With the target set to **zero**, the strict test says a path holding exactly R0 has *succeeded* —
+it cleared a bar of nothing by having nothing. That is not hypothetical. ARVA's own withdrawal
+clamp (`w <- min(w, max(0, portfolio))`) makes negative terminal wealth **structurally
+impossible**, so `Wealth < 0` can never fire, and at `bequeathment_pct = 0` ruin read **0.00%**
+on runs where paths had already been driven to exactly zero and were paying the retiree nothing
+(measured, 100 paths, ladder 8y: 10/100 depleted at `wd = 6%`, **61/100** at `wd = 9%`, all of
+them *before* month 360).
+
+So when the target is zero — and only then — the test becomes `<=` and running out of money
+counts as ruin. **Consequence, and it is correct rather than a collision:** at
+`target_real == 0`, `ruin_prob` and `depletion_prob` are the same number by construction. With no
+bequest to fail, the only way to fail is to run out.
+
+`depletion_prob` is now `mean(ruin_flags(Wealth, 0, 0))` rather than `mean(Wealth <= 0)`, in both
+`Thesis.R` and `Summarise_Run.R`. It had the identical defect: it printed **0.00%** on runs where
+61% of paths were broke, because a depleted portfolio never reaches exactly `0.0`. That went
+beyond the literal zero-bequest change deliberately - leaving it would have printed
+"complete depletion 0.00%" directly beneath "ruin 61.00%", in the same block, about the same
+paths.
+
+
+**A depleted portfolio never lands on exactly R0**, so the zero branch carries a tolerance. ARVA
+drives the balance to zero and equity then keeps compounding a zero-ish number, so what reaches
+month 360 is floating-point residue — measured, the smallest terminal wealths on a zero-target
+run are `7.3e-24, 6.1e-23, 2.1e-22 … 1.1e-06`. A bare `<= 0` fires on **nothing**: 0 of 100 paths
+even where 61 are broke.
+
+`tol = 1e-6` is **where "numerically zero" ends, not a policy threshold**, and it was picked by
+measurement rather than taste — on two independent configs it reproduces the count of paths that
+actually hit zero at some month *exactly*:
+
+| threshold | ruin, wd 6% | ruin, wd 9% |
+|---|---|---|
+| `<= 0` | 0% | 0% |
+| **`<= 1e-6`** | **10%** | **61%** |
+| paths that hit zero at any month | **10** | **61** |
+| `<= R0.01` | 21% | 71% |
+| `<= R1` | 28% | 74% |
+| `<= R100` | 30% | 81% |
+
+Anything looser starts sweeping in paths that never depleted. It also matches `audit_new()`'s own
+`tol_abs`, so the project keeps one notion of "too small to be a real rand". The **positive**
+branch stays strict and untoleranced: R1,000,000 ± a millionth of a rand is not a distinction
+worth drawing, and loosening it would start calling paths that *met* the bequest goal ruined.
+`target_real` is passed to `ruin_flags()` as the **scalar** rather than inferred from
+`target_path`, so the branch is explicit about which case it is in — inferring it from a vector
+that happens to be all zeros would let a path-level accident look like a policy choice.
 
 The headline figure is the **equity-plus-residual-cash** one. The old equity-only number is
 still printed beside it so the size of the measurement effect stays visible, and terminal values
@@ -589,13 +737,93 @@ under *any* realized inflation path rather than only under one.
 for it; purchasing power is already preserved by indexing from t0. `decision_matrix()` returns
 `withdrawal = current_income` unchanged on that branch, and `inflation_raise = FALSE`.
 
-**A Defend cut is permanent** — `real_income *= (1 - defend_cut)`, never restored. Ten Defend
-years compound to 0.95¹⁰ = 60% of the original standard of living. Deliberate: it is a
-ratchet-down guardrail, and keeping it makes results comparable with the existing runs.
+**A Defend cut is permanent, and it is a LADDER-PHASE guardrail only** — `real_income *=
+(1 - defend_cut)`, never restored while the ladder runs. Ten Defend years compound to
+0.95¹⁰ = 60% of the original standard of living *for the remainder of the ladder phase*.
+Deliberate: it is a ratchet-down guardrail.
+
+**It does NOT follow the retiree into ARVA (changed 2026-08-25).** ARVA's income floor is the
+original `wd * pot`, not `real_income` — see "Why there is an income floor" under `ARVA.R`'s
+section for the full reasoning. So `real_income` governs what the ladder phase pays and what the
+funded ratio and extension sizing are computed against; it has no effect on the post-ladder rule.
+A path that defended steps back **up** to the full level at its first ARVA withdrawal, the same
+way the `static_drawdown` arm's `Z` does.
 
 `Income_real_history` records the actual monthly payment deflated back to t0 rands. On a path
 that never defends it is a flat line at `wd * pot` — the visual statement of "level real
 income" the whole strategy is built on.
+
+---
+
+## The static withdrawal rule (`post_ladder_rule = "static_drawdown"`)
+
+The post-ladder comparator against ARVA. **Rewritten 2026-08-25**; the previous version is
+described at the end of this section, because published figures produced under it are not
+comparable and the argument name still carries its fingerprints.
+
+```
+Z              = static_drawdown_pct * (t0 bonds at cost + t0 cash + t0 equity)    # == pct * pot
+w(m, s)        = min( Z * nfac[m, s],  max(0, EPort[s] + cash_open[s]) )
+transfer(m, s) = max(0, min(w - cash_open[s], EPort[s]))                           # CASH FIRST
+```
+
+Struck on each 12-month anniversary of **that path's own** `ladder_end_month`, then paid out
+flat as `w/12` over the following year.
+
+**`Z` is the static thing — not the percentage.** The input percentage is applied **once**, at
+t0, to **full assets** (all three sleeves), yielding a real rand amount in t0 rands. It is never
+applied to a balance again. At `wd = 6%` on a R10m pot, `Z = R600,000` real, and the first
+post-ladder withdrawal is worth exactly that.
+
+**Escalation is by each path's own REALIZED CPI** (`nfac`), not the flat `inflation_rate`
+assumption — the same convention the ladder's own withdrawals use. A path that realized hotter
+inflation draws a correspondingly larger nominal amount, so `Z` holds its purchasing power under
+*any* inflation path rather than only under the assumed one. This is the same fix as defect 4:
+the assumption sets expectations, realized CPI moves money.
+
+**Cash first, equity for the shortfall only.** The full year's `w` must be in the bank account at
+the start of the withdrawal year, so the equity sale is the *gap*: with `w = 1000` against a cash
+balance of 500, 500 of equity is sold, not 1000. The three t0 sleeves therefore all reach the
+retiree — the ladder-phase cash residual is consumed rather than riding to month 360, and cash
+interest is spent through the **funding** side even though it never enters the **sizing** side.
+A negative `cash_open` makes the transfer larger by exactly the overdraft, repaying it out of
+equity, exactly as under ARVA.
+
+**It CAN deplete, and that is the point.** A fixed real liability is not self-limiting the way a
+percentage-of-balance rule is, so `w` is clamped to `max(0, EPort + cash_open)` — a withdrawal
+cannot manufacture assets that are not there. Measured on a 30-path smoke test at `wd = 6%`,
+ladder 8y: 54 of 518 post-ladder withdrawal-years hit that clamp. Under the old rule the number
+was structurally zero.
+
+### `Z` is NOT `real_income`
+
+They are numerically equal at t0 when `static_drawdown_pct == wd`, and they diverge the moment a
+Defend fires. `real_income[s]` is the **ladder's** secured income and a Defend cut lowers it
+permanently; `Z` is fixed at t0 and no decision ever moves it. **A path that Defended during the
+ladder phase steps back UP to the full `Z` at its first post-ladder withdrawal.** That follows
+directly from the specification ("this is what will remain static") and is deliberate, but it
+means the static arm is not income-comparable with the ARVA arm on Defend-heavy paths: ARVA's
+floor tracks the cut, `Z` does not.
+
+### What it replaced, and why the old figures are void
+
+The old rule drew `static_drawdown_pct × EPort` — a fixed **percentage of the current nominal
+equity balance**, excluding cash, with no indexation. Three consequences, all now gone:
+
+- **It could not ruin.** `EPort ← EPort × (1 − p)` is geometric, so the balance approaches zero
+  only asymptotically. Against this project's bootstrap (SA equity Jan 1994 – Jun 2026, **15.07%
+  compound nominal / 8.74% compound real**, 17.3% vol) the portfolio *grew* at `0.94 × 1.0874 ≈
+  +2.2%/yr real` while paying income. Measured ruin was **0.00% at both `wd = 6%` and `wd = 9%`**
+  — a floor artifact, not a finding.
+- **It never touched cash**, so the ladder-phase residual plus its 7% interest rode untouched to
+  month 360 (terminal cash R6.17m vs R106k under ARVA) and was scored as terminal wealth.
+- **"Static" meant static *percentage***, the opposite of the retirement literature's usual sense
+  (a constant inflation-adjusted rand amount — the 4%/SAFEMAX family). A reader would have
+  assumed a fixed liability and been shown a rule with none.
+
+**Any recorded `_RULE=static*` result predates the rewrite.** The cache's schema check does NOT
+catch this — the cached *fields* are unchanged, only their meaning moved — so
+`rm Runs/sensitivity_cache/*RULE=static*` before the next sweep.
 
 ---
 
@@ -648,8 +876,10 @@ R4.39m; cutting on redemption months, **R4.21m**.
 
 **Where `inflation_rate` is and is not used**: **not** to escalate the liability — the real
 liability is level by construction. **Only** to derive the real rate credited on idle cash, via
-Fisher: `real = (1 + nominal)/(1 + inflation) − 1`. At the base case that is exactly **0%
-real**.
+Fisher: `real = (1 + nominal)/(1 + inflation) − 1`. At `cash_annual_rate = 7%` (raised from 5%,
+see Analysis workflow step 5) against `inflation_rate = 5.8%` that is now **≈+1.13% real**
+(it was exactly 0% real at the earlier 5%/5.8% pairing — the number moves with the rate, the
+mechanism does not).
 
 **UNITS.** One unit = **R100 of start-date-indexed par**. In that unit real flows are the plain
 quoted numbers and the real price is `market_price / index_ratio` — *and*, critically, the
@@ -897,7 +1127,7 @@ closing(m) = opening(m) + deposits(m) - withdrawal(m)
   pv_bequest <- bequest_target_real * factor(m,s) * (1+inflation_rate)^years_left *
                 (1 + y_T)^(-years_left)         # y_T off the NOMINAL curve
   w_target   <- max(0, (portfolio - pv_bequest) / af)
-  w_floor    <- real_income[s] * factor(m, s)   # the income the ladder secured
+  w_floor    <- wd * pot * factor(m, s)         # the level they RETIRED on, never Defend-cut
   w          <- min(max(w_target, min(w_floor, max(0, portfolio))), max(0, portfolio))
   transfer   <- max(0, min(w - cash_open[s], EPort[s]))   # only the shortfall
   EPort[s]   <- EPort[s] - transfer
@@ -918,13 +1148,32 @@ closing(m) = opening(m) + deposits(m) - withdrawal(m)
 
   **Why there is an income floor.** As `years_left` shrinks the reserve approaches the full
   target, so a portfolio only just above it would otherwise pay almost nothing for the last few
-  years — a retiree starving to protect their own estate. The floor is the real income the ladder
-  was securing (cut by any Defend, indexed to today). It has a sharp consequence, measured and
-  accepted: it converts a *gracefully declining* income into *full income until the money runs
-  out, then zero*. At 15 paths the median path's worst year improved (R465,973 → R570,000) while
-  the 5th percentile worst year fell to **R0** (from R191,950). The floor protects the middle and
-  cliff-edges the tail. `arva_floor_years` counts, per path, the ARVA years where it bound — i.e.
-  the years the bequest was deliberately sacrificed to keep eating.
+  years — a retiree starving to protect their own estate. The floor is **the level the retiree
+  retired on — the original `wd * pot` in t0 rands**, indexed to today by that path's own
+  realized CPI. It has a sharp consequence, measured and accepted: it converts a *gracefully
+  declining* income into *full income until the money runs out, then zero*. At 15 paths the
+  median path's worst year improved (R465,973 → R570,000) while the 5th percentile worst year
+  fell to **R0** (from R191,950). The floor protects the middle and cliff-edges the tail.
+  `arva_floor_years` counts, per path, the ARVA years where it bound — i.e. the years the bequest
+  was deliberately sacrificed to keep eating.
+
+  **The floor is NOT Defend-cut (changed 2026-08-25).** It used to be `real_income[s]`, the
+  ladder's income, which a Defend cut lowers permanently — so a ladder-phase cut followed the
+  retiree into a decumulation phase that has no ladder left to defend and no mechanism to ever
+  restore the income. It also made the ARVA arm and the `static_drawdown` arm structurally
+  non-comparable: the static rule's `Z` is fixed at t0 and ignores Defend (see "The static
+  withdrawal rule"), so on any path that defended the two rules were being asked to deliver
+  *different incomes* while being scored on the same ruin metric. Both floors are now the same
+  t0-real level, `wd * pot`.
+
+  **Defend is therefore a LADDER-PHASE guardrail only.** It still cuts the payments actually made
+  while the ladder runs, and still feeds the funded ratio and the extension sizing through
+  `real_income` — but it no longer binds the post-ladder rule, so a path that defended steps back
+  **up** to the full level at its first ARVA withdrawal. `real_income_final` is now a record of
+  what the ladder phase paid, not a predictor of the ARVA floor. **This raises ARVA's measured
+  ruin**, because it removes the relief that defended — i.e. already struggling — paths used to
+  carry into ARVA; every ARVA figure recorded before this date is stale (see "Results recorded
+  before 2026-08-25" below).
 
   **Why the base is equity + cash.** The cash account is part of the retiree's wealth, not a
   conduit bolted to it. Pricing the annuity off equity alone both understates what they can
@@ -982,8 +1231,9 @@ closing(m) = opening(m) + deposits(m) - withdrawal(m)
 - **No equity top-up if cash runs dry** — it simply goes negative, counted and reported.
 - Equity compounds for everyone, both phases.
 
-Returns `EPort_history`, `Cash_history`, **`Wealth_history`** (= equity + cash, the series ruin
-is measured on), `Cash_deposit_history`, `Cash_withdrawal_history`, **`Cash_interest_history`**,
+Returns `EPort_history`, `Cash_history`, **`Bond_value_history`**, **`Wealth_history`**
+(= equity + cash + bonds, the series ruin is measured on), `Cash_deposit_history`,
+`Cash_withdrawal_history`, **`Cash_interest_history`**,
 **`Income_real_history`**, `ARVA_withdrawal_history`, **`deposits_by_month`**,
 **`real_deposits`**, **`nominal_factor`**, `ladder_end_month`, `ladder_years_final`,
 `bond_sale_amount`, `ladder_locked`, **`real_income_final`**, **`cash_negative_months`**,
@@ -991,10 +1241,47 @@ is measured on), `Cash_deposit_history`, `Cash_withdrawal_history`, **`Cash_inte
 **`arva_equity_drawn`**, **`arva_floor_years`**, **`n_unaffordable`**, `decision_log`, `EPort`,
 **`Cash`**, **`Wealth`**.
 
-`Wealth_history` excludes the bond ladder mid-run — the sleeve is not marked monthly, because
-repricing is per-path and expensive. It is exact from each path's own liquidation onward, and
-therefore exact at month 360, which is where every headline number is taken. The fan charts plot
-it and say so on the axis.
+### `Wealth_history` now includes the bond ladder (changed 2026-08-26)
+
+It used to be `EPort_history + Cash_history` only, so during the ladder phase it omitted the
+entire bond sleeve — **R3,404,649 of a R10m pot at t0, 34% of the portfolio**, and the one asset
+the whole strategy is built around. Any reading of mid-run "wealth" was of a retiree's equity and
+bank account while ignoring their bonds. `Sensitivity_Analysis.R`'s graph 10 (overdraft) and
+graph 12 (permanent-ruin month) both scan this matrix, so both were measuring that partial
+quantity.
+
+It is now `EPort_history + Cash_history + Bond_value_history`, where
+**`Bond_value_history[k + 1, s]`** is the nominal mark of path `s`'s holdings at elapsed month
+`k` — the same instant the other two record.
+
+- **No headline number moves.** Every path's ladder empties itself through its own redemptions
+  well before month 360 (see "the ladder-exit step is a no-op" below), so the last row of
+  `Bond_value_history` is zero on every path and terminal `Wealth`, `ruin_prob` and everything
+  derived from them are unchanged. Confirmed by re-running the base case: ruin identical to the
+  pre-change figure. What changes is the **shape** of the series between t0 and the ladder's end.
+- **Repriced monthly, not carried forward from the annual review.** A stale annual mark would
+  still contain coupons that have since been paid into the cash account — a double count, and
+  exactly the class of defect this codebase exists to prevent. The month convention makes the
+  handover clean: a coupon landing in simulation month `m` is credited to cash in
+  `Cash_history[m + 1, ]`, while the mark at elapsed month `m` keeps only flows strictly after
+  `t0 + m` months, so it is already excluded from `Bond_value_history[m + 1, ]`. No ILB in this
+  universe redeems on the 1st and t0 is the 1st, so no flow ever lands exactly on a boundary and
+  slips past both filters.
+- **It is affordable because of a lean marker, not because the mark is approximated.**
+  `reprice_ladder()` costs ~13.6 ms per call on this universe against ~1 ms of actual arithmetic;
+  the rest is per-call `data.frame` construction, the `bonds[bonds$bond_code %in% held, ]` subset
+  and lubridate's `%m+%`. At ~132 ladder-phase months × 1,000 paths that overhead alone is
+  ~30 minutes on a run that otherwise takes ~9. **`ladder_rand_value()`** (`ILB_Repricing.R`)
+  returns the same number as a scalar, reusing per-bond cashflow schedules precomputed once by
+  **`ilb_flow_schedules()`**. That precompute is exact rather than approximate:
+  `single_ilb_real_cashflows()` anchors its coupon grid backwards from the bond's own redemption
+  date, so the grid does not depend on `start_date` — `start_date` only filters it.
+- **The two implementations are held to each other, not trusted.**
+  **`boundary_check_ladder_rand_value()`** (`Invariants.R`, wired into `run_boundary_checks()`
+  via a new optional `real_yc` argument) asserts
+  `ladder_rand_value(...) == sum(reprice_ladder(...)$rand_value)` over a grid of `(month, sim)`
+  pairs — deliberately not just t0, where they agree trivially off the same static column — and
+  **stops** on any mismatch. Change one and the check fails until you change the other.
 
 `decision_log` is now collected as a list and bound **once** — the old `rbind`-per-row was
 quadratic (30,000 reallocations on a full run).
@@ -1017,15 +1304,251 @@ and the path locks. The comment in the file now says so.
 
 ## Known limitations / active placeholders
 
-1. **`Sensitivity_Analysis.R` is broken and unmigrated.** It still opens with
-   `source("functions/Reddington.R")` — a file that has not existed for several commits — and
-   calls `optimize_redington_immunization()`, `bond_cashflow_schedule()` and
-   `size_ladder_cash_buffer()`, none of which exist. Its
-   `run_dynamic_ladder_simulation_toggle()` is a stale copy of an engine that has been
-   completely rewritten twice since. It fails on line 52. The five PNGs in
-   `sensitivity_plots/` are output from the **old nominal Redington model** and describe
-   nothing current. **Note that `decisions_enabled` now exists on the real engine**, so the
-   duplicated toggle function should be deleted rather than migrated.
+1. **`Sensitivity_Analysis.R` is migrated onto the current API.** Every sweep point runs the real
+   `run_dynamic_ladder_simulation()` — no `Reddington.R`, no duplicated
+   `run_dynamic_ladder_simulation_toggle()`. Built around a single **143-point grid** (ladder
+   5–15y × wd 4–10% by **0.5%**, 13 wd values, `decisions_enabled = TRUE`) plus a separately-built
+   **no-ladder baseline arm** (wd 4–10%, 100% of the pot in equity at t0, decumulated by the
+   engine's own ARVA code unmodified — see `Dynamic_Ladder.R`'s `no_ladder` argument, `FALSE` by
+   default so every other caller, Thesis.R included, is unaffected). Every plot pulls from those
+   two building blocks via `run_config()`'s cache — nothing downstream triggers a fresh
+   simulation. **12 numbered graphs + 6 lettered ones (A-F), 24 PNGs + 1 CSV** (Graphs 4 and 11 each produce 5 of the PNGs, one
+   per ladder length — see below). All axis/title text now reads **"Target Withdrawal (%)"**, not
+   "Withdrawal Rate (%)" — relabeled throughout the file (every plot, every heatmap, every
+   section-header comment) to make clear this is the swept parameter, not a realized amount.
+   Two mentions of "withdrawal rate" survive elsewhere in the codebase, deliberately: `Thesis.R`'s
+   `wd` parameter comment and its outlay-exceeds-pot error message both describe the actual `wd`
+   value in the single-run model, not this file's sweep axis.
+   - **1–2**: target-withdrawal and ladder-length multi-line sweeps, read off the grid.
+   - **3**: ruin-probability heatmap, empirical optimum annotated.
+   - **4**: **Decision matrix ON vs. OFF** — static vs. dynamic ladder, **2 lines**, produced
+     **once per ladder length in `G4_LADDER_LINES <- c(5, 8, 10, 12, 15)`** (all five already sit
+     inside `ladder_vals_grid` (5:15), so no grid extension was needed to add this). Five separate
+     PNGs, same two-line format/styling throughout, ladder length in the title: the
+     `BASE_LADDER_YEARS` (10y) case keeps the original filename `04_ladder_vs_noladder.png`
+     unchanged; the other four get a `_<LL>y` suffix (`04_ladder_vs_noladder_5y.png`, `_8y`,
+     `_12y`, `_15y`) — a naming choice, not something the task text specified, flagged when made.
+     The no-ladder arm was deliberately removed from this graph and its wealth table (it still
+     feeds graphs 6/8/9) — an earlier version had 3 lines here; if you're looking at old output
+     expecting a no-ladder line on this specific plot, that was intentionally cut. `G4_LADDER_LINES`
+     is defined once, near `BASE_LADDER_YEARS`, and reused by both the Graph 4 loop and the
+     up-front config-count printout, so the two can never drift apart on which lengths are swept.
+   - **5**: optimal ladder length by wd — **a table, not a plot** (`05_optimal_ladder_full_ranking.csv`
+     + console), one row per wd: wd, optimal ladder length, ruin% at that optimum. Ties broken
+     toward the *shorter* ladder (less capital tied up in the lower-yielding sleeve for the same
+     outcome).
+   - **6, 8**: terminal-Wealth and NPV small-multiple histograms, 4 combos (base case, grid
+     optimum, grid worst-ruin, no-ladder) — x-axis in proper `R5,000,000`-style Rand formatting
+     (`fmt_r()`, reused everywhere the file prints money), not R's default scientific notation.
+     **Padding fix (2026-08-24):** `hist()` defaults to zero-padding (`xaxs = "i"`) around
+     explicit `breaks`, so the outermost bar in every panel used to sit flush against the panel
+     border — visually indistinguishable from the largest values being clipped, even though
+     `hist()`'s own binning never actually dropped any data (verified directly:
+     `sum(hist(v, breaks = brk, plot = FALSE)$counts) == length(v)` held for every combo before
+     the fix). `plot_hist_grid()` now passes an explicit `xlim` padded 4% beyond the real data
+     range on each side (R's own default `xaxs = "r"` padding, made explicit), computed
+     independently per call — graph 6 (Wealth) and graph 8 (NPV) each get their own range, since
+     the two quantities aren't comparable and shouldn't share one.
+   - **9**: NPV heatmap, single-hue sequential scale, prints whether the ruin-optimal and
+     NPV-optimal grid points agree (on one recorded run they **diverged**: ruin minimized at
+     14y/wd 4%, NPV at 9y/wd 4% — a shorter ladder leaves more of the pot compounding in equity,
+     higher expected payout at the cost of thinner downside protection).
+   - **10**: **overdraft-month heatmap** — `min_overdraft_month` per config: the earliest
+     simulation month (1–360) any sufficiently-sampled path had **absolute** Wealth
+     (EPort + Cash + bonds, since 2026-08-26 — this metric previously read a Wealth_history that
+     excluded the bond sleeve entirely, so during the ladder phase it was testing a retiree's
+     equity and bank account while ignoring their bonds; every recorded run of this heatmap
+     predates that fix and found zero breaches, which is now even more expected)
+     touch or cross zero, distinct from graph 3's target-relative terminal `ruin_prob` — see
+     defect 6 above, the ladder/cash account are solved to never breach under the *assumed*
+     inflation rate, so a breach means realized conditions outran that buffer. **Never called
+     "ruin" in code.** **Threshold is `Wealth <= 0`, not `Wealth < 0`** — touching zero counts as
+     a breach, not just crossing below it. `overdraft_month` is derived from
+     `sim_result$Wealth_history` *inside* `run_config()`, before that full history matrix is
+     discarded (only the derived length-`num_sims` vector is cached, matching the file's stated
+     memory discipline). LOWER is worse (earlier failure) — the opposite direction from
+     `ruin_prob` — so the color palette runs the **opposite** way too (un-reversed `"RdYlGn"`, not
+     `rev()`'d): confirmed by tracing the code, not just relabeled. Both extremes are annotated
+     (worst = earliest failure anywhere plotted; best = latest first-failure *among plotted cells*,
+     explicitly caveated in its own label since a blank cell — too few breaching paths — is at
+     least as good and arguably better). A config's `min_overdraft_month` is NA (blank/grey, never
+     zero) unless `n_overdraft >= MIN_OVERDRAFT_N <- ceiling(0.05 * num_sims)` — a single-path
+     extreme statistic is far noisier than a mean at the same sample size, so 5% was chosen sized
+     for an eventual 1,000-sims/point run (50 breaching paths, non-noisy) rather than whatever
+     `SWEEP_NUM_SIMS` happens to be on a given test run.
+
+     **Every breach is also classified ladder-phase vs. post-ladder**, per path, per config:
+     `ladder_phase_overdraft_count <- sum(overdraft_month <= ladder_end_month)` (a breach exactly
+     *at* `ladder_end_month` counts as ladder-phase — that is the last simulation month still in
+     ladder phase, confirmed by tracing `months_into_arva <- m - ladder_end_month[s] - 1` in
+     `Dynamic_Ladder.R` and by a synthetic boundary-case unit test). Summed across every config
+     into one end-of-run headline line rather than a plot or a blocking gate — the point is a
+     validation signal, not an expected outcome: the ladder/cash account is solved to never
+     breach before its own end under the assumed inflation rate, so a materially nonzero count
+     here would mean that design assumption is failing in practice, not that the model found a
+     bug. Staleness is keyed specifically on this field (not on `overdraft_month`'s mere presence)
+     precisely because a large batch of pre-existing cache files already had `overdraft_month`
+     from before this field was added — keying on the older field would have wrongly accepted
+     those as current.
+
+     **On the full run recorded at `SWEEP_NUM_SIMS = 50` (234 configs, ~53 min including one
+     external kill and a clean disk-checkpoint resume): zero paths breached anywhere across the
+     entire run, 0/0 of those during the ladder phase** — the heatmap renders its "nothing to
+     plot" panel. Consistent with an earlier `169`-config run's finding (also zero breaches) and
+     the most direct empirical confirmation yet that overdraft is a much rarer failure mode than
+     terminal ruin (which hit 90–100% at the same grid's most stressed cells in the same run).
+     Whether either heatmap or the breach count shows anything at `SWEEP_NUM_SIMS = 1,000` is
+     still open. Building this also surfaced and fixed a latent crash in the shared
+     `bilinear_upsample()` helper (used by all three heatmaps): it errored if any row/column had
+     fewer than 2 non-NA points — never hit by the denser ruin/NPV heatmaps, but a near-certainty
+     here given how sparse overdraft data is; now degrades to NA instead.
+   - **11**: **ARVA vs. static withdrawal (post-ladder)** — a second post-ladder decumulation
+     rule, and deliberately the *fixed-liability* opposite of ARVA rather than a simpler cousin
+     of it. **Rewritten 2026-08-25** (see "The static withdrawal rule" below for the full
+     mechanic and for what it replaced): the retiree draws a **constant REAL amount `Z`**, struck
+     once at t0 as `static_drawdown_pct` × **full t0 assets** (bonds at cost + opening cash +
+     equity, which sum to `pot` by construction), escalated thereafter by **each path's own
+     realized CPI** — never by the flat `inflation_rate` assumption. No income floor, no
+     bequest-reserve amortization, no mortality/annuity-factor weighting, and **no percentage
+     ever re-applied to a later balance** — the percentage sets `Z` and is then done. Like ARVA
+     it funds the year **cash first**, selling equity only for the shortfall, and the **full
+     year's withdrawal sits in the cash account at the start of the withdrawal year**.
+     Implemented as a `post_ladder_rule = c("ARVA", "static_drawdown")` argument on
+     `run_dynamic_ladder_simulation()` (`Dynamic_Ladder.R`), branching only inside the existing
+     annual post-ladder block — the monthly cash mechanics and everything ladder-phase are
+     untouched. `static_drawdown_pct` defaults to the config's own `wd` when swept at that value,
+     so `Z = wd × pot` — numerically the same real income the ladder itself secures.
+     `run_config()`'s cache key includes both `post_ladder_rule` and `static_drawdown_pct` so the
+     two rules' results can never collide. **The rewrite invalidates every cached
+     `_RULE=static*` entry** — those hold results from the old percentage-of-equity rule and are
+     NOT detected as stale by the schema check (the cached *fields* are unchanged; only their
+     meaning moved), so delete them by hand before the next sweep:
+     `rm Runs/sensitivity_cache/*RULE=static*`. Plotted as its own standalone 2-line graph, swept
+     across the same target-withdrawal grid, same `ruin_prob` metric. **Extended (2026-08-24) to
+     every length in `G4_LADDER_LINES`**, not just `BASE_LADDER_YEARS` — `G4_LADDER_LINES` is
+     reused from Graph 4's own definition, not redefined, and the two graphs share a single
+     `ladder_suffixed_filename()` helper (factored out of what was Graph 4's inline naming
+     ternary) so their five-file naming convention can never drift apart: `BASE_LADDER_YEARS`
+     (10y) keeps the original `10_arva_vs_static_drawdown.png` filename, the other four lengths
+     get a `_<LL>y` suffix.
+   - **12 (NEW, 2026-08-24)**: **permanent-ruin-month heatmap** — `min_permanent_ruin_month` per
+     config, same grid/axes/direction/palette/annotation conventions as graph 10 (both now share
+     one generic `plot_worst_best_month_heatmap()` helper, parameterized on title/key/path-noun
+     text only - graph 10's own call passes the original wording unchanged, so its output is
+     byte-for-byte identical to before the refactor). Distinct from BOTH graph 10
+     (`overdraft_month`: absolute Wealth vs. zero, no target, any breach counts, typically sparse)
+     and graph 3 (`ruin_prob`: target-relative but terminal-only, no timing of *when* a path
+     became irrecoverable). `permanent_ruin_month[s]` is found by scanning backward from month
+     `horizon` for the latest month a path's Wealth was still `>= ` that month's own
+     bequeathment target; the month right after is `permanent_ruin_month`, or month 1 if the path
+     was never above target. NA if the path is not terminally ruined - a path that dips below
+     target and recovers by month `horizon` does not count, however long or deep the dip. The
+     target series is `bequeathment_target_real` (the identical real figure `ruin_prob` is tested
+     against) reinterpreted nominal at *every* month via `nfac_all[t+1, ]`, rather than only once
+     at `nfac_all[horizon+1, ]` as the terminal-only test does - not a different or new target,
+     see the fuller note on this in "The bequeathment target, reinterpreted per-month" below.
+     **A path qualifies here if and only if it fails the exact same terminal test `ruin_prob`
+     already uses**, so `n_permanent_ruin` must always exactly equal `round(ruin_prob *
+     num_sims)` for the same config - enforced with `stopifnot()` inside `run_config()` on
+     **every single config**, not just asserted in a comment. Verified twice on real data: held
+     with zero mismatches across all 270 feasible configs in the 2026-08-24 real run (checked both
+     by the assertion itself, which would have halted the run on failure, and independently by
+     re-parsing the console log after the fact), and separately in a 30-sim smoke test beforehand.
+     Same `MIN_OVERDRAFT_N`-style min-n gating as graph 10, reusing that constant unchanged (not a
+     new threshold) - but unlike graph 10, this heatmap is **well-populated, not sparse**, exactly
+     because of the invariant above: `ruin_prob` already reaches 90-100% at this grid's most
+   - **A–F (NEW, 2026-08-26)**: **three metrics × two post-ladder rules, by ladder length** —
+     six plots sharing one x-axis (target withdrawal), one line set **{0, 5, 8, 12, 15} years**,
+     and one set of held-fixed settings (decision matrix ON, bequest **R1,000,000 in T0-real
+     rands** — the file-wide default, not a per-graph override). Only (metric) × (rule) varies:
+
+     | | ruin | NPV | terminal wealth |
+     |---|---|---|---|
+     | **static real withdrawal** | A `12_ruin_vs_wd_static.png` | B `13_npv_vs_wd_static.png` | C `14_terminal_wealth_vs_wd_static.png` |
+     | **ARVA** | D `15_ruin_vs_wd_arva.png` | E `16_npv_vs_wd_arva.png` | F `17_terminal_wealth_vs_wd_arva.png` |
+
+     **Ladder = 0 is the `no_ladder` arm**, not a zero-length ladder: 100% of the pot in equity
+     at t0, decumulated by the post-ladder rule **from month 1**, so the static 0y line pays a
+     constant real `Z = wd × pot` for the whole 30 years.
+
+     **The decision matrix setting is deliberately not uniform across the lines.** The four real
+     ladders (5, 8, 12, 15y) run with it **ON**; the 0y arm runs with it **OFF**, and
+     `af_config()` passes `decisions_enabled = FALSE` explicitly rather than leaning on
+     `run_config()`'s internal forcing (the two are equivalent today — the `no_ladder` cache key
+     omits the DM flag entirely — but the explicit form puts the intent in the code and survives
+     any future change to that default). This is not a caveat on the graphs, it is what the 0y
+     line *means*: it stands for having no bond ladder at all, so it must not extend, hold,
+     repair or defend anything. An arm with no ladder that could still take ladder decisions
+     would not be the comparator these six graphs exist to provide. Both the legend
+     ("No ladder (0y, decisions OFF)" vs "Ladder 8y (decisions ON)") and the subtitle say so on
+     the plot itself.
+
+     **Not a duplicate of graph 1**, though A and D look close: graph 1 plots ruin vs wd for
+     ladder {5, 8, **10**, 12, 15} under **ARVA only**. D swaps 10y for the no-ladder arm, and A
+     has no equivalent at all — graph 11 compares ARVA vs static at a *fixed* ladder length, one
+     plot per length, and never puts the lengths together on a single static-rule axis.
+
+     **Units: B/C/E/F are all T0-real medians**, so the four are comparable to each other. NPV is
+     real by construction; terminal wealth uses a new **`Wealth_real`** vector cached by
+     `run_config()` (`sim_result$Wealth / nominal_factor[horizon + 1, ]`, the same conversion
+     `compute_npv()` makes internally), *not* the nominal `Wealth` that graph 6 plots. This
+     deliberately does not inherit graph 6's nominal convention — see the units caveat above.
+
+     **`Wealth_real` is a cache schema change**, so it is now the field `run_config()`'s staleness
+     check keys on, replacing `n_permanent_ruin` per this file's own rule of always keying on the
+     *newest* field. Every pre-existing cache entry is therefore stale and will be re-simulated.
+
+     **New simulation cost: 13 configs** — the static `no_ladder` arm only (one per wd). The ARVA
+     lines reuse the main grid and the existing no-ladder arm; the static 5/8/12/15y lines reuse
+     graph 11's sweep, which already covers all four via `G4_LADDER_LINES`. Total configs the file
+     may simulate moves **286 → 299**.
+
+     stressed cells, so `n_permanent_ruin` clears the threshold easily there.
+   **The NPV metric** (`NPV_path = PV(withdrawal stream) + PV(terminal Wealth)`) is computed
+   entirely in T0-real rands — the withdrawal leg reuses the engine's own `Income_real_history`
+   rather than re-deriving a real/nominal conversion, and terminal Wealth is deflated by the
+   engine's own `nominal_factor` before discounting — at a fixed `DISCOUNT_RATE_REAL = 3%`,
+   deliberately *not* `cash_annual_rate`, on two grounds that hold **regardless of its current
+   sign**: it is a live policy rate (see `Thesis.R`'s own comment, which explicitly flags it for
+   revisiting whenever it's next recalibrated), not a structural valuation assumption, so tying a
+   30-year NPV benchmark to it would make that benchmark move every time the policy rate does; and
+   it prices a specific instrument (the ladder's cash bridge, via the Fisher real rate) rather than
+   a general cost of capital suitable for comparing strategies. (At the earlier `cash_annual_rate =
+   5%` against 5.8% inflation the implied real rate was negative, −0.756% — which would have made
+   NPV read backwards as a success metric on its own; at the current 7% it is positive, ≈+1.13%, so
+   that specific failure mode no longer applies, but the two reasons above hold either way — see
+   the fuller version of this note in `Sensitivity_Analysis.R`'s own header comment.)
+   Runs at `SWEEP_NUM_SIMS` — **not a fixed value**; it has been changed repeatedly during
+   development (200 → 1,000 → 50, at various points, sometimes by direct edits outside any
+   session) — check the constant rather than assuming a number. `run_config()`'s in-memory cache
+   holds `ruin_prob`, `n_overdraft`, `ladder_phase_overdraft_count`, `n_permanent_ruin`,
+   `min_permanent_ruin_month`, and three length-`num_sims` vectors (`Wealth`, `NPV`,
+   `overdraft_month`; `permanent_ruin_month` is a fourth) per config, not the full `sim_result` —
+   a few hundred KB total across the whole grid, not the few-hundred-MB a full-`sim_result` cache
+   would need; checked explicitly each time a version of this file has added another field, not
+   assumed. **The cache key
+   includes `num_sims`** (`wd=..._LL=..._DM=..._N=<num_sims>`) specifically so a `SWEEP_NUM_SIMS`
+   change can never silently reload results computed at a different precision — different sim
+   counts coexist independently in `Runs/sensitivity_cache/`. **Cache schema changes are detected,
+   not silently accepted**: a cached config missing a field the current code expects is treated as
+   a cache miss and re-simulated, not returned as an incomplete object. Staleness is keyed on the
+   **newest** field a schema change introduces, never an older one that might exist under a stale
+   definition — when the overdraft threshold changed from `Wealth < 0` to `Wealth <= 0` and
+   `ladder_phase_overdraft_count` was added, ~432 existing cache files already had the *older*
+   `overdraft_month` field (from before that redefinition), so keying staleness on
+   `overdraft_month`'s mere presence would have wrongly accepted them as current; keying on
+   `ladder_phase_overdraft_count` instead correctly forced a full re-simulation of the grid.
+   **Disk checkpointing**: each config's result is written to `Runs/sensitivity_cache/*.rds` as it
+   completes. This was added mid-development after the sweep's background process was killed by
+   the environment three times in one run (external stops, not bugs — every kill left a clean log
+   with no R error); a plain re-run of the file after a kill reloads every already-completed config
+   from disk and resumes from the first missing one. It has since paid for itself again: the
+   234-config real run that validated the overdraft-threshold change, the ladder-phase breach
+   count, the static-drawdown comparator and the per-ladder-length Graph 4 was itself killed once
+   partway through (at ladder=8y of 11) and resumed cleanly with zero lost work. Individual config
+   runtimes have been observed to range from under 10 seconds to over 5 minutes for the *same*
+   config on different runs, purely from shared system load (see limitation 2) — plan for that
+   variance, not the best case.
 2. **The run is slow: ~1.8 s/path → roughly 30 minutes for 1,000.** The cost is the
    per-(path, month) repricing that path-dependent curves *require*. Vectorising
    `reprice_ladder()` across paths is the obvious win and is what would make a 1,000-path
@@ -1047,9 +1570,12 @@ and the path locks. The comment in the file now says so.
    where path quality shows up.
 9. **The bootstrapped bond return series is computed and never used** (`bond_monthly_returns`).
 10. **Fractional bond units** — the backward pass is continuous, not integer.
-11. **No baseline comparator.** Hulett & Swanepoel (2024), named in the proposal, is not
-    implemented. `decisions_enabled = FALSE` now gives a clean static-ladder arm to compare
-    against, which is the missing half of that job.
+11. **No baseline comparator against a *named* strategy.** Hulett & Swanepoel (2024), named in
+    the proposal, is not implemented. `decisions_enabled = FALSE` gives a static-ladder arm and
+    `Sensitivity_Analysis.R`'s no-ladder arm (100% equity, ARVA from month 1 — see limitation 1)
+    gives a no-ladder-at-all arm; both are now run and compared on ruin, terminal wealth and NPV,
+    which covers the *comparison* half of this job even though the *specific* Hulett & Swanepoel
+    rule still is not implemented.
 12. **ILBs are treated as exactly real.** SA ILBs index off a 4-month-lagged, daily-interpolated
     CPI, so a flow is fixed to the price level of four months earlier and is not exactly
     constant in real terms. Flagged in-file as second-order — and note that the model's
@@ -1059,35 +1585,144 @@ and the path locks. The comment in the file now says so.
     That is a modelling question, not an arithmetic one — the audit confirms the ratio is
     computed on the right money, not that the rule is a good rule.
 
+### The bequeathment target, reinterpreted per-month (`Sensitivity_Analysis.R`'s graph 12)
+
+Written so a future revisit can understand exactly what graph 12's `permanent_ruin_month` does
+with the bequeathment target without re-deriving it, or cleanly remove the per-month extension
+and fall back to the terminal-only lookup if it turns out not to be wanted.
+
+**What exists everywhere else in this file (and in `Thesis.R`):** `bequeathment_target_real`
+(`= bequeathment_pct * pot`, a single fixed T0-real rand figure) is converted to nominal terms
+**once**, at the very end of the horizon, via `nfac_all[horizon + 1, ]` — that is
+`bequeathment_target_path`, and it is what `ruin_prob` is tested against
+(`Sensitivity_Analysis.R` line ~298: `bequeathment_target_path <- bequeathment_target_real *
+nfac_all[horizon + 1, ]`).
+
+**What graph 12 does differently:** inside `run_config()` (`Functions/Sensitivity_Analysis.R`,
+around line 646-647), the exact same `bequeathment_target_real` is converted to nominal terms at
+**every** month of the horizon instead of only the last one:
+
+```r
+wealth_hist <- sim_result$Wealth_history[-1, , drop = FALSE]           # [horizon x n_sims]
+target_hist <- bequeathment_target_real * nfac_all[-1, , drop = FALSE]  # SAME shape, SAME rows
+```
+
+`nfac_all[-1, ]` drops the row-1 (t0) entry the same way `Wealth_history[-1, ]` drops its row-1
+opening balance, so row `t` of each lines up with simulation month `t` with no re-indexing.
+**This is the same real target, reinterpreted at each month via that path's own realized CPI —
+not a different or newly-invented target.** Row `horizon` of `target_hist` is, by construction,
+identical to the existing `bequeathment_target_path` (both are `bequeathment_target_real *
+nfac_all[horizon + 1, ]`), which is exactly why the CRITICAL INVARIANT in graph 12's own
+description above holds: `terminally_ruined <- wealth_hist[horizon, ] < target_hist[horizon, ]`
+is not a second derivation of `ruin_prob`, it is a re-read of the identical terminal test.
+
+**Why per-month, not just terminal:** `ruin_prob` alone says whether a path ends below target; it
+says nothing about *when* it became irrecoverable, which is what graph 12 exists to show (the
+motivation matching graph 10's absolute-Wealth timing, but target-relative and non-recovering
+instead of absolute-zero and any-breach).
+
+**To cleanly revert to the terminal-only lookup** (remove the per-month extension entirely,
+should it turn out not to be wanted): in `run_config()`, replace the `target_hist` line above
+with a single terminal-only value (`target_final <- bequeathment_target_real * nfac_all[horizon +
+1, ]`), replace every other reference to `target_hist[m, ]` inside the `permanent_ruin_month`
+loop with `target_final` (there is no other timing information to preserve once the target is
+terminal-only, so the backward scan over months becomes meaningless — `permanent_ruin_month`
+would collapse to "does this path ever cross below target and never come back," which is a
+different, cheaper question than what graph 12 currently answers), and remove graph 12's own
+section and the `permanent_ruin_mat` grid-loop block that feeds it. `ruin_prob` itself is
+untouched either way — it already used only the terminal row.
+
 ---
 
 ## Suggested next steps
 
-1. **Migrate `Functions/Sensitivity_Analysis.R`** onto the current API, delete its duplicated
-   `run_dynamic_ladder_simulation_toggle()` in favour of the engine's own `decisions_enabled`
-   argument, and regenerate the five PNGs.
-2. **Build the static comparator** off `decisions_enabled = FALSE`, then Hulett & Swanepoel
-   (2024). `Run_And_Save.R` + `compare_runs()` are the machinery for it — save the static arm
-   under its own `RUN_LABEL` and table the two bundles against each other. Note that
-   `Run_And_Save.R` hardcodes `decisions_enabled = TRUE` in its saved `params`; it must be
-   threaded through properly before the static arm is saved, or the bundle will mislabel itself.
-3. **Speed up the simulation** — vectorising repricing across paths is the obvious win.
-4. **Calibrate the breakeven process** against real SA breakeven data.
-5. **Revisit `ladder_locked` at the cap** — on this universe a 15-year cap makes locking
+1. **Run `Sensitivity_Analysis.R` at full precision.** The migration is done (see limitation 1);
+   `SWEEP_NUM_SIMS` has been changed repeatedly during development (200 → 1,000 → 50 at various
+   points) — check the constant rather than assuming a value, and raise it once thesis-quality
+   sweep numbers are needed. Nothing else in the file has to change to do that. Note the schema
+   caveat under limitation 1: a change that adds a new cached field (like `n_permanent_ruin`)
+   makes *every* existing cache entry stale regardless of `SWEEP_NUM_SIMS`, so the next run after
+   such a change is a genuine full re-simulation even if the sim count itself hasn't moved — this
+   has now happened twice for real: first when the overdraft threshold changed to `<= 0` (234
+   configs, ~53 min at `SWEEP_NUM_SIMS = 50`), then again when graph 12's `permanent_ruin_month`
+   was added and Graph 11 was extended to all five `G4_LADDER_LINES` (**the current total is 286
+   configs**, up from 234 - Graph 11 now contributes 5× the configs it used to), which
+   re-simulated the entire grid again from scratch (~53 min at the same sim count, one external
+   kill and a clean checkpoint resume mid-run). **The 286-config figure, not 234, is current** as
+   of 2026-08-24 - re-check `n_grid + n_extra_configs`'s own printed total rather than assuming
+   either number, since a future schema or grid change will move it again.
+2. **Wire the grid/no-ladder comparators into a full bundle comparison.**
+   `Sensitivity_Analysis.R` compares the static ladder (`decisions_enabled = FALSE`) against the
+   dynamic ladder on ruin, terminal wealth and NPV (graph 4), and separately compares both against
+   a no-ladder-at-all baseline (graphs 6, 8–9) — a strict superset of the old "build a static
+   comparator" ask, though graph 4 itself no longer includes the no-ladder line (deliberately cut
+   — see limitation 1). What is still missing: `Run_And_Save.R` + `compare_runs()`, the machinery
+   for saving each arm as its own labelled *bundle* the way Thesis.R's headline run is inspected,
+   are untouched (`Run_And_Save.R` still hardcodes `decisions_enabled = TRUE` in its saved
+   `params`), and Hulett & Swanepoel (2024) specifically is still not implemented as a named
+   strategy — the no-ladder arm is a useful floor, not a stand-in for that rule.
+3. **Sanity-check the NPV metric's discount-rate assumption.** `DISCOUNT_RATE_REAL = 3%` is a
+   single fixed constant (`Sensitivity_Analysis.R`), chosen as a reasonable real-terms assumption
+   but not calibrated or swept. Graph 9 already shows the ruin-optimal and NPV-optimal grid points
+   can diverge (14y/wd 4% vs 9y/wd 4% on one run) — worth checking whether that ordering is stable
+   across a plausible range of discount rates before leaning on it, and whether the NPV metric
+   belongs in Thesis.R's own reporting alongside the income/ruin figures, not just the sensitivity
+   sweep.
+4. **Re-run the overdraft-month heatmap (graph 10) at higher precision.** Three full runs recorded
+   so far at `SWEEP_NUM_SIMS = 50` — an earlier 169-config grid, a 234-config grid, and the
+   current 286-config grid (under the `Wealth <= 0` threshold, with
+   `ladder_phase_overdraft_count` classification) — have **all three** found **zero** breaching
+   paths anywhere, ladder-phase or post-ladder. `MIN_OVERDRAFT_N` (5% of `num_sims`) has never
+   been cleared at this sim count, so the heatmap is currently empty every time. Whether it finds
+   anything real at `SWEEP_NUM_SIMS = 1,000` (50 breaching paths needed per cell to plot) is still
+   an open question, not yet answered. **Graph 12 (permanent-ruin-month) is the useful contrast
+   here**: same min-n gating, same sim count, but well-populated on the same 286-config run — its
+   target-relative test is a much less rare event than an absolute-Wealth breach on this universe,
+   so it is already a meaningful diagnostic at `SWEEP_NUM_SIMS = 50` even while graph 10 is not.
+5. **Speed up the simulation** — vectorising repricing across paths is the obvious win.
+6. **Calibrate the breakeven process** against real SA breakeven data.
+7. **Revisit `ladder_locked` at the cap** — on this universe a 15-year cap makes locking
    near-inevitable, and a locked path's Extend decisions are silently inert.
-6. **Interrogate the funded-ratio rule itself** (limitation 13) now that the arithmetic under it
+8. **Interrogate the funded-ratio rule itself** (limitation 13) now that the arithmetic under it
    is trustworthy. It is the last big unexamined piece: it discounts a 5.8%-escalating expense
    stream at nominal curve yields, so `funded_ratio >= 1` — and therefore Extend & Harvest —
    fires on most reviews even on paths that end far below target.
-7. **Sweep surplus cash back into equity during the LADDER phase.** ARVA now consumes the
+9. **Sweep surplus cash back into equity during the LADDER phase.** ARVA now consumes the
    residual — it prices the annuity on equity plus cash and spends the cash first — so the
-   *terminal* problem is solved. What remains is that the surplus sits idle for the whole ladder
-   phase, up to 15 years, earning roughly −0.8% real instead of equity returns. Its largest
-   component is structural (R175,392 of the median R302,801, see the decomposition above): each
-   extension sub-solve assumes it opens with `fresh$cash_at_start`, and the engine tops up a
-   shortfall but **never removes a surplus**, so an account that gets ahead stays ahead. An annual
-   sweep of cash above a stated ceiling back into equity would fix that and close the Defend
-   over-funding leak in the same move.
+   *terminal* problem is solved. Confirmed 2026-08-24 (see "Investigated and resolved" under
+   Headline results): terminal residual cash is down to R63,117–R92,308 (5% and 7% respectively,
+   current engine) either way, a rounding error next to median equity — so this problem is solved
+   regardless of `cash_annual_rate`, not something that specific rate happens to fix. What remains
+   is that the surplus sits idle for the whole ladder phase, up to 15 years; at 5% that was
+   roughly −0.8% real, at 7% the Fisher real rate on ladder cash is positive, ≈+1.13%, which
+   changes the sign of the argument for sweeping and should be re-checked before acting on it (the
+   ladder-phase decomposition below is still on an old, and now confirmed *stale-beyond-the-rate*,
+   engine version — see item 10). Its largest component was structural (R175,392 of the median
+   R302,801, on that old run): each extension sub-solve assumes it opens with
+   `fresh$cash_at_start`, and the engine tops up a shortfall but **never removes a surplus**, so an
+   account that gets ahead stays ahead. Whether that structural leak is still the dominant term on
+   the current engine, at either rate, is unmeasured. An annual sweep of cash above a stated
+   ceiling back into equity would fix it and close the Defend over-funding leak in the same move.
+10. **Rebuild the ladder-phase cash-residual decomposition (the A/B/C/D toggle table) on the
+    CURRENT engine.** It is a bespoke 25-path experiment, not part of the repo, and — per the
+    2026-08-24 investigation — its own "5%" baseline almost certainly predates one or more
+    unrelated code changes made since it was captured, the same way "Headline results"' old
+    figures did (see "Investigated and resolved" there). Rebuilding it is now understood to be
+    about refreshing it onto the *current, already-fixed* engine, at whichever rate is live -
+    not specifically about `cash_annual_rate`, which the same investigation showed moves this
+    kind of figure only modestly.
+11. **(Optional, lower priority) Identify which earlier code change moved the "Headline results"
+    numbers.** The 2026-08-24 investigation confirmed `cash_annual_rate` 5%→7% is NOT the cause of
+    the large swing in extensions-per-path (6→3), terminal residual cash (R3.6M→R63k, at a
+    *matched* 5%), or the equity-only-vs-total ruin gap (35pts→0.2pts, also at matched 5%) — a
+    same-seed, same-bootstrap, current-engine run at the OLD 5% rate reproduces the *small*
+    modern figures, not the old documented ones (see the comparison table). Something else
+    changed the engine's behavior between whenever those old headline numbers were captured and
+    now, and was never re-measured. Finding the exact change would need a `git bisect`-style walk
+    re-running the base case at each candidate commit - not attempted, and not blocking (the
+    current numbers are internally consistent and trustworthy regardless of which past change
+    caused the drift), but would close out the historical record if someone wants it precisely
+    attributed.
 
 ## Key references
 

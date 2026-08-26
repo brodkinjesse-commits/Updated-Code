@@ -69,6 +69,65 @@
 # floating-point accumulation over 360 months.
 # ==============================================================================
 
+# ==============================================================================
+# ruin_flags() - THE ONE DEFINITION OF "RUINED"
+# ==============================================================================
+# Ruin is computed in four separate places (Thesis.R, Sensitivity_Analysis.R's
+# run_config(), that file's graph-12 permanent_ruin_month block, and
+# Summarise_Run.R). They must agree exactly - graph 12 even asserts
+# n_permanent_ruin == round(ruin_prob * num_sims) - so the comparison itself
+# lives here rather than being retyped at each site.
+#
+#   wealth       terminal (or per-month) TOTAL wealth, nominal
+#   target_path  the real target expressed in THAT path's own nominal rands
+#   target_real  the target in t0 rands - the SCALAR, e.g. bequeathment_pct * pot
+#
+# THE ZERO-TARGET CASE IS SPECIAL, DELIBERATELY.
+# With a positive target the test is strict (`<`): landing exactly on the
+# bequest goal MET the goal, and is not ruin.
+#
+# With the target set to ZERO, that same strict test says a path holding exactly
+# R0 has "succeeded" - it cleared a bar of nothing by having nothing. That is the
+# degenerate reading, and it is not hypothetical: measured on this model at
+# bequeathment_pct = 0, ARVA's withdrawal clamp (w <- min(w, max(0, portfolio)))
+# makes NEGATIVE wealth structurally impossible, so `Wealth < 0` can never fire
+# and ruin reads 0.00% on runs where 61 of 100 paths had already been driven to
+# exactly zero and were paying the retiree nothing at all.
+#
+# So when the target is zero - and ONLY then - the test becomes `<=`, and running
+# out of money counts as ruin. Note the consequence: at target_real == 0,
+# ruin_prob and depletion_prob (mean(Wealth <= 0)) become the same number by
+# construction - and depletion_prob is itself now mean(ruin_flags(wealth, 0, 0)),
+# not a bare mean(wealth <= 0), which had this same defect. That is correct, not
+# a collision: with no bequest to fail, the only way to fail is to run out.
+#
+#
+# WHY THE ZERO BRANCH NEEDS A TOLERANCE AND THE POSITIVE ONE DOES NOT.
+# A depleted portfolio never lands on exactly 0.0. ARVA drives it to zero and
+# then equity keeps compounding a zero-ish balance, so what survives to month 360
+# is floating-point residue: measured, the smallest terminal wealths on a
+# zero-target run are 7.3e-24, 6.1e-23, 2.1e-22 ... 1.1e-06. A bare `<= 0` test
+# therefore fires on NOTHING - 0 of 100 paths - even where 61 of them are broke.
+#
+# tol = 1e-6 is not a policy threshold, it is where "numerically zero" ends, and
+# it was chosen by measurement rather than taste: on two independent configs it
+# reproduces the count of paths that actually hit zero at some month EXACTLY -
+# 10/10 at wd 6%, 61/61 at wd 9% - while the next thresholds up start sweeping in
+# paths that never depleted at all (R0.01 -> 71%, R1 -> 74%, R100 -> 81% at
+# wd 9%). It also matches audit_new()'s own tol_abs, so the project has one
+# notion of "too small to be a real rand".
+#
+# The positive branch stays strict and untoleranced: R1,000,000 +/- a millionth
+# of a rand is not a distinction worth drawing, and loosening it would start
+# calling paths that MET the bequest goal ruined.
+# `target_real` is passed as the scalar rather than inferred from target_path so
+# the branch is explicit about which case it is in. Inferring it from a vector
+# that happens to be all zeros would make a path-level accident look like a
+# policy choice.
+ruin_flags <- function(wealth, target_path, target_real, tol = 1e-6) {
+  if (target_real <= 0) wealth <= target_path + tol else wealth < target_path
+}
+
 # ------------------------------------------------------------------------------
 # audit_new()
 # ------------------------------------------------------------------------------
@@ -350,7 +409,15 @@ boundary_check_deposits_vs_schedule <- function(res_ilb, bonds, valuation_date,
 # The warning threshold is deliberately generous (25 bp): this is meant to catch
 # a parameter that has drifted away from its data, not to police a deliberate
 # forward-looking view that differs from history.
-check_inflation_assumption <- function(inflation_monthly_ratios, inflation_rate,
+#
+# cash_annual_rate is a REQUIRED parameter, not a default, deliberately: the
+# "implied real cash rate" line below used to hardcode 5% directly in its own
+# formula rather than reading the project's actual cash_annual_rate (Thesis.R) -
+# harmless while the two happened to agree, but it would have silently gone
+# stale the moment cash_annual_rate changed (as it did, to 7% - see Thesis.R's
+# own comment on that constant). Forcing the caller to pass it explicitly
+# closes that class of drift the same way the rest of this file exists to.
+check_inflation_assumption <- function(inflation_monthly_ratios, inflation_rate, cash_annual_rate,
                                        tol_pp = 0.0025, verbose = TRUE) {
 
   horizon   <- nrow(inflation_monthly_ratios)
@@ -365,8 +432,8 @@ check_inflation_assumption <- function(inflation_monthly_ratios, inflation_rate,
                 100 * realised, 100 * median(path_ann)))
     cat(sprintf("  paths above the assumption    : %.1f%%\n", 100 * mean(path_ann > inflation_rate)))
     cat(sprintf("  implied real cash rate: assumed %+.3f%%, realised %+.3f%% (mean)\n",
-                100 * ((1 + 0.05) / (1 + inflation_rate) - 1),
-                100 * mean((1 + 0.05) / (1 + path_ann) - 1)))
+                100 * ((1 + cash_annual_rate) / (1 + inflation_rate) - 1),
+                100 * mean((1 + cash_annual_rate) / (1 + path_ann) - 1)))
     cat(sprintf("  %s  gap of %+.3f pp\n",
                 if (abs(gap) > tol_pp) "WARN " else "OK   ", 100 * gap))
     cat("------------------------------------------------------------------\n")
@@ -385,16 +452,78 @@ check_inflation_assumption <- function(inflation_monthly_ratios, inflation_rate,
 }
 
 # ------------------------------------------------------------------------------
+# boundary_check_ladder_rand_value()
+# ------------------------------------------------------------------------------
+# ladder_rand_value() (ILB_Repricing.R) is a second, lean implementation of a
+# quantity reprice_ladder() already computes. It exists only because marking the
+# ladder on every (path, month) - which is what puts the bond sleeve into
+# Wealth_history - cannot afford reprice_ladder()'s per-call data.frame and
+# lubridate overhead. Every real/nominal defect this project has had came from
+# two things that were supposed to agree and silently did not, so these two are
+# not trusted to agree: they are checked, over a grid, before any simulation
+# runs, and a mismatch STOPS rather than warns.
+#
+# Deliberately checked at MANY (month, sim) pairs, not just t0: the two agree
+# trivially at month 0 (both read the same static column) and only diverge, if
+# they diverge, once the stochastic real curve and the CPI factor are involved.
+boundary_check_ladder_rand_value <- function(res_ilb, bonds, valuation_date,
+                                             real_yc, reference_cpi,
+                                             cpi_t0 = ILB_REFERENCE_CPI,
+                                             months = c(0, 1, 7, 19, 20, 43, 96, 137, 180),
+                                             sims = c(1, 2, 5),
+                                             tol = 1e-6) {
+  units <- setNames(rep(0, nrow(bonds)), bonds$bond_code)
+  units[names(res_ilb$bond_units)] <- res_ilb$bond_units
+  sched <- ilb_flow_schedules(bonds, valuation_date)
+
+  months <- months[months <= nrow(reference_cpi)]
+  sims   <- sims[sims <= ncol(reference_cpi)]
+
+  worst <- 0; worst_at <- NULL; n <- 0L
+  for (m in months) {
+    vdn <- valuation_date %m+% months(m)
+    for (s in sims) {
+      ref  <- sum(reprice_ladder(units, bonds, valuation_date, m, s,
+                                 real_yc, reference_cpi, cpi_t0)$rand_value)
+      lean <- ladder_rand_value(units, bonds, sched, vdn, m, s,
+                                real_yc, reference_cpi, cpi_t0)
+      d <- abs(ref - lean)
+      n <- n + 1L
+      if (d > worst) { worst <- d; worst_at <- c(month = m, sim = s, reprice = ref, lean = lean) }
+    }
+  }
+
+  if (worst > tol + 1e-8 * max(1, abs(worst_at[["reprice"]]))) {
+    stop(sprintf(paste0("BOUNDARY CHECK FAILED - ladder_rand_value() disagrees with ",
+                        "reprice_ladder().\n  worst at month %d, sim %d: reprice_ladder = %.6f, ",
+                        "ladder_rand_value = %.6f (diff %.6f)\n",
+                        "  These are two implementations of ONE number and must agree exactly. ",
+                        "See ILB_Repricing.R's note on why the lean one exists."),
+                 worst_at[["month"]], worst_at[["sim"]],
+                 worst_at[["reprice"]], worst_at[["lean"]], worst))
+  }
+  invisible(list(n = n, worst = worst))
+}
+
+# ------------------------------------------------------------------------------
 # run_boundary_checks()
 # ------------------------------------------------------------------------------
 # Both of the above plus the CPI anchor assertion, as one call. Put this
 # immediately after the initial optimize_ilb_ladder() and before the simulation.
 run_boundary_checks <- function(res_ilb, bonds, valuation_date, reference_cpi,
-                                cpi_anchor, cpi_t0 = ILB_REFERENCE_CPI, verbose = TRUE) {
+                                cpi_anchor, cpi_t0 = ILB_REFERENCE_CPI, verbose = TRUE,
+                                real_yc = NULL) {
 
   assert_cpi_anchor(cpi_anchor, cpi_t0)
   a <- boundary_check_reprice_t0(res_ilb, bonds, valuation_date, reference_cpi, cpi_t0)
   b <- boundary_check_deposits_vs_schedule(res_ilb, bonds, valuation_date, cpi_t0)
+  # real_yc is optional ONLY so that callers written before ladder_rand_value()
+  # existed keep working; every real call site should pass it. Without it the
+  # lean marker that fills Bond_value_history goes unchecked.
+  cc <- if (!is.null(real_yc)) {
+    boundary_check_ladder_rand_value(res_ilb, bonds, valuation_date, real_yc,
+                                     reference_cpi, cpi_t0)
+  } else NULL
 
   if (verbose) {
     cat("\n--- t0 boundary checks -------------------------------------------\n")
@@ -403,6 +532,12 @@ run_boundary_checks <- function(res_ilb, bonds, valuation_date, reference_cpi,
                 format(round(a$cost, 2), big.mark = ",")))
     cat(sprintf("  PASS  zero-inflation deposits == schedule      %d months, R %s total\n",
                 length(b$schedule), format(round(sum(b$schedule), 2), big.mark = ",")))
+    if (!is.null(cc)) {
+      cat(sprintf("  PASS  ladder_rand_value == reprice_ladder      %d (month, sim) pairs, worst diff R %.2e\n",
+                  cc$n, cc$worst))
+    } else {
+      cat("  SKIP  ladder_rand_value == reprice_ladder      (real_yc not supplied)\n")
+    }
     cat("------------------------------------------------------------------\n")
   }
 

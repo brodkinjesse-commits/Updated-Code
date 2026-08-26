@@ -96,11 +96,28 @@ summarise_run <- function(x,
   Wealth <- sim_result$Wealth          # == EPort + Cash
 
   # ---- ruin -----------------------------------------------------------------
+  # ruin_flags() is defined canonically in Invariants.R, but this file is
+  # deliberately standalone - it summarises a saved .rds bundle in a fresh
+  # session with none of the model sourced (see the note above) - so it uses
+  # that definition when it is available and falls back to an inline copy when
+  # it is not. The rule, in both cases: STRICT `<` against a positive target
+  # (landing exactly on the bequest goal met it), but `<=` when the target is
+  # ZERO, because a path holding exactly R0 has not "cleared" a bar of nothing -
+  # it has run out. See Invariants.R for the full reasoning and for the measured
+  # case that motivated it.
   target_real <- bequeathment_pct * pot
   target_path <- target_real * cpi_end
-  ruin        <- mean(Wealth < target_path)
-  ruin_equity <- mean(EPort  < target_path)
-  depletion   <- mean(Wealth <= 0)
+  .ruined <- if (exists("ruin_flags", mode = "function")) {
+    ruin_flags
+  } else {
+    function(wealth, tp, tr, tol = 1e-6) if (tr <= 0) wealth <= tp + tol else wealth < tp
+  }
+  ruin        <- mean(.ruined(Wealth, target_path, target_real))
+  ruin_equity <- mean(.ruined(EPort,  target_path, target_real))
+  # depletion is ruin against a zero target - same definition, same tolerance.
+  # See the note in Thesis.R: a bare `<= 0` never fires, because a depleted
+  # portfolio keeps floating-point residue rather than reaching exactly 0.0.
+  depletion   <- mean(.ruined(Wealth, 0, 0))
 
   # ---- income ---------------------------------------------------------------
   income_real_m  <- sim_result$Income_real_history            # already t0 rands
